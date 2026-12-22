@@ -97,8 +97,19 @@ pub enum ImportedRecord {
         test_id: String,
         platform: String,
         reason_code: String,
+        source_revision: String,
     },
 }
+
+/// Reason codes accepted for a `NOT_RUN` result. The schema, the v3 builder
+/// and the v3 parser share this list.
+pub const NOT_RUN_REASON_CODES: &[&str] = &[
+    "MISMATCH",
+    "TIMEOUT",
+    "INPUT_UNAVAILABLE",
+    "DISABLED",
+    "INVALID_INPUT",
+];
 
 fn token(s: &str) -> bool {
     !s.is_empty()
@@ -179,6 +190,7 @@ pub fn import<A: EvidenceAdapter>(
                     .expect("checked non-PASS reason")
                     .code()
                     .into(),
+                source_revision: item.source_revision.clone(),
             });
             return Ok(());
         }
@@ -234,6 +246,99 @@ pub fn import<A: EvidenceAdapter>(
         return Err("invalid number of evidence records".into());
     }
     Ok(output)
+}
+
+/// Build a Test Evidence v3 JSON record carrying a `NOT_RUN` result.
+/// `source_revision` must be a real 40-character lowercase hex revision; no
+/// placeholder is fabricated. The result is always `NOT_RUN`.
+pub fn not_run_to_v3(
+    test_id: &str,
+    platform: &str,
+    reason_code: &str,
+    source_revision: &str,
+) -> Result<Value, String> {
+    if !token(test_id) || !token(platform) {
+        return Err("invalid test_id or platform".into());
+    }
+    if !NOT_RUN_REASON_CODES.contains(&reason_code) {
+        return Err("unknown NOT_RUN reason code".into());
+    }
+    if !revision(source_revision) {
+        return Err("invalid source_revision".into());
+    }
+    Ok(json!({
+        "schema_version": 3,
+        "test_id": test_id,
+        "platform": platform,
+        "result": "NOT_RUN",
+        "reason": reason_code,
+        "source_revision": source_revision,
+        "observations": []
+    }))
+}
+
+/// Parse a Test Evidence v3 JSON record into `ImportedRecord::NotRun`.
+/// Only `result == "NOT_RUN"` is accepted; PASS/SKIP/BLOCKED are rejected.
+/// This validates the `NOT_RUN` subset it consumes (identifiers, reason code,
+/// revision, observations), not every field of the full schema.
+pub fn not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
+    if value.get("schema_version").and_then(Value::as_u64) != Some(3) {
+        return Err("invalid Test Evidence v3 schema_version".into());
+    }
+    let test_id = value
+        .get("test_id")
+        .and_then(Value::as_str)
+        .ok_or("missing test_id")?;
+    let platform = value
+        .get("platform")
+        .and_then(Value::as_str)
+        .ok_or("missing platform")?;
+    let result = value
+        .get("result")
+        .and_then(Value::as_str)
+        .ok_or("missing result")?;
+    if result != "NOT_RUN" {
+        return Err("refusing non-NOT_RUN result".into());
+    }
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or("missing reason")?;
+    if reason.trim().is_empty() {
+        return Err("empty NOT_RUN reason".into());
+    }
+    if !NOT_RUN_REASON_CODES.contains(&reason) {
+        return Err("unknown NOT_RUN reason code".into());
+    }
+    let source_revision = value
+        .get("source_revision")
+        .and_then(Value::as_str)
+        .ok_or("missing source_revision")?;
+    if !revision(source_revision) {
+        return Err("invalid source_revision".into());
+    }
+    if !token(test_id) || !token(platform) {
+        return Err("invalid test_id or platform".into());
+    }
+    let observations = value
+        .get("observations")
+        .and_then(Value::as_array)
+        .ok_or("missing observations")?;
+    if observations.iter().any(|item| {
+        item.get("key")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+            || item.get("value").and_then(Value::as_str).is_none()
+            || item.as_object().map(|o| o.len() != 2).unwrap_or(true)
+    }) {
+        return Err("invalid observation".into());
+    }
+    Ok(ImportedRecord::NotRun {
+        test_id: test_id.to_string(),
+        platform: platform.to_string(),
+        reason_code: reason.to_string(),
+        source_revision: source_revision.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -440,5 +545,84 @@ mod tests {
     fn ignored_sink_error_cannot_turn_partial_evidence_into_success() {
         let catalog = [registered("single", RunnerScope::Synthetic)];
         assert!(import(&IgnoreRejection, &json!({}), &catalog).is_err());
+    }
+
+    #[test]
+    fn not_run_v3_round_trip() {
+        let value = not_run_to_v3(
+            "public.single",
+            "synthetic-target",
+            "DISABLED",
+            &"a".repeat(40),
+        )
+        .unwrap();
+        assert_eq!(value["result"], "NOT_RUN");
+        assert_ne!(value["result"], "PASS");
+        assert_ne!(value["result"], "SKIP");
+        assert_ne!(value["result"], "BLOCKED");
+        let parsed = not_run_from_v3(&value).unwrap();
+        assert!(
+            matches!(parsed, ImportedRecord::NotRun { reason_code, .. } if reason_code == "DISABLED")
+        );
+        // Rejected results.
+        for bad in ["PASS", "SKIP", "BLOCKED", "FAIL"] {
+            let mut v = value.clone();
+            v["result"] = serde_json::json!(bad);
+            assert!(not_run_from_v3(&v).is_err(), "{bad}");
+        }
+        // Rejected source revisions, both when building and parsing.
+        for bad in ["", "short", &"A".repeat(40), &"g".repeat(40)] {
+            assert!(not_run_to_v3("public.single", "synthetic-target", "DISABLED", bad).is_err());
+            let mut v = value.clone();
+            v["source_revision"] = serde_json::json!(bad);
+            assert!(not_run_from_v3(&v).is_err(), "{bad}");
+        }
+        // Unknown free-form reason is refused rather than copied through.
+        let mut v = value.clone();
+        v["reason"] = serde_json::json!("arbitrary private text");
+        assert!(not_run_from_v3(&v).is_err());
+        // The builder refuses codes the parser would refuse.
+        assert!(not_run_to_v3(
+            "public.single",
+            "synthetic-target",
+            "CRASH",
+            &"a".repeat(40)
+        )
+        .is_err());
+        // Injected identifiers are refused, never copied into reports.
+        let mut v = value.clone();
+        v["test_id"] = serde_json::json!("evil\nPASS");
+        assert!(not_run_from_v3(&v).is_err());
+        // Observations are required and must be key/value strings.
+        let mut v = value.clone();
+        v.as_object_mut().unwrap().remove("observations");
+        assert!(not_run_from_v3(&v).is_err());
+        let mut v = value.clone();
+        v["observations"] = serde_json::json!([{"key": "k", "value": 1}]);
+        assert!(not_run_from_v3(&v).is_err());
+        // The stored revision survives parsing.
+        match not_run_from_v3(&value).unwrap() {
+            ImportedRecord::NotRun {
+                source_revision, ..
+            } => assert_eq!(source_revision, "a".repeat(40)),
+            _ => panic!("wrong variant"),
+        }
+        // The published fixture round-trips through parse and rebuild.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../examples/test-evidence-v3.synthetic.json"))
+                .unwrap();
+        let ImportedRecord::NotRun {
+            test_id,
+            platform,
+            reason_code,
+            source_revision,
+        } = not_run_from_v3(&fixture).unwrap()
+        else {
+            panic!("wrong variant")
+        };
+        assert_eq!(
+            not_run_to_v3(&test_id, &platform, &reason_code, &source_revision).unwrap(),
+            fixture
+        );
     }
 }

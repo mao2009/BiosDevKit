@@ -1,10 +1,13 @@
 pub mod artifact_paths;
 pub mod artifacts;
 pub mod bootstrap;
+pub mod claim_states;
 pub mod contract_import;
 pub mod contracts;
 pub mod evidence;
 pub mod evidence_import;
+pub mod observation;
+pub mod sha256_manifest;
 pub mod trace_diff;
 pub mod trace_ingest;
 pub mod traces;

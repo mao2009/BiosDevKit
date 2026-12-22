@@ -14,10 +14,12 @@ or independent execution occurs here**. Output observations explicitly say
 scope (synthetic/host/emulator/hardware). No combination of catalog and
 runner-reported PASS proves genuine BIOS compatibility.
 
-Test Evidence v1 cannot encode `NOT_RUN` without conflating it with `SKIP`.
-The importer therefore returns an explicit typed `NotRun` variant instead of
-fabricating a v1 PASS/SKIP record. The caller must handle this separately;
-a future schema version could serialize it unambiguously.
+Test Evidence v1 and v2 cannot encode `NOT_RUN` without conflating it with
+`SKIP`. Test Evidence v3 adds `NOT_RUN` as a first-class result status with a
+required reason. The importer returns an explicit typed `NotRun` variant for
+`SourceRecord` inputs; the v3 builder/parser (`not_run_to_v3`/`not_run_from_v3`)
+round-trips it together with the source revision. The caller must still handle
+it separately from PASS/SKIP.
 
 Only fixed reason codes are exported. The source adapter's error strings are
 replaced at the importer boundary, preventing raw private content from entering
