@@ -69,13 +69,25 @@ pub fn init(target: &Path) -> Result<Vec<String>, String> {
             .map_err(|e| format!("creating target {}: {e}", target.display()))?;
     }
 
-    // Refuse non-empty target.
     let is_empty = fs::read_dir(target)
         .map_err(|e| format!("reading target {}: {e}", target.display()))?
         .next()
         .is_none();
     if !is_empty {
-        return Err(format!("target is not empty: {}", target.display()));
+        // Idempotent re-run: a target that already holds exactly this template
+        // is a no-op. Anything else is a collision and is refused.
+        for (rel, content) in TEMPLATE_FILES {
+            match fs::read_to_string(target.join(rel)) {
+                Ok(existing) if existing == *content => {}
+                _ => {
+                    return Err(format!(
+                        "target is not empty and not an initialized project: {}",
+                        target.display()
+                    ))
+                }
+            }
+        }
+        return Ok(Vec::new());
     }
 
     // Never overwrite: check every destination first.
@@ -216,7 +228,7 @@ pub fn doctor(target: &Path) -> DoctorReport {
         }
     }
 
-    for rel in REQUIRED_FILES {
+    for rel in REQUIRED_FILES.iter().filter(|rel| **rel != MANIFEST_FILE) {
         if !target.join(rel).exists() {
             missing.push(format!("missing {rel}"));
         }
@@ -282,14 +294,67 @@ mod tests {
     }
 
     #[test]
-    fn init_refuses_collision() {
-        let t = temp_dir("collision");
-        fs::create_dir_all(&t).unwrap();
-        // empty but create a colliding file? empty check catches; simulate by precreating then init on parent?
-        // Instead test that second init fails.
+    fn init_is_idempotent() {
+        let t = temp_dir("idempotent");
+        assert_eq!(init(&t).unwrap().len(), TEMPLATE_FILES.len());
+        // Second run on an initialized target is a no-op.
+        assert!(init(&t).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn init_refuses_conflicting_content() {
+        let t = temp_dir("conflict");
         init(&t).unwrap();
-        let t2 = t.clone();
-        assert!(init(&t2).is_err());
+        fs::write(t.join("README.md"), "locally edited").unwrap();
+        assert!(init(&t).is_err());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn init_refuses_non_directory_target() {
+        let t = temp_dir("filetarget");
+        fs::write(&t, "x").unwrap();
+        assert!(init(&t).is_err());
+        let _ = fs::remove_file(&t);
+    }
+
+    #[test]
+    fn template_workflow_is_read_only_and_pinned() {
+        let wf = include_str!("../templates/bootstrap/.github/workflows/ci.yml");
+        assert!(wf.contains("permissions:\n  contents: read"), "{wf}");
+        for line in wf
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("- uses:"))
+        {
+            let reference = line
+                .split('@')
+                .nth(1)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            assert_eq!(reference.len(), 40, "action is not SHA-pinned: {line}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn generated_skeleton_passes_host_tests() {
+        let t = temp_dir("skeleton");
+        init(&t).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("tests/host/test_synthetic.sh")
+            .current_dir(&t)
+            .output()
+            .expect("running generated host test");
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let _ = fs::remove_dir_all(&t);
     }
 

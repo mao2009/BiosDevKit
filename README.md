@@ -20,6 +20,17 @@ This project does **not** bundle proprietary BIOS images, commercial game ROMs, 
 4. Add reference-vs-implementation trace comparisons.
 5. Build per-platform adapters without placing platform specifics in the core.
 
+## Project bootstrap
+
+```
+biosdevkit init <target>   # materialize the minimal project template
+biosdevkit doctor [path]   # read-only check: 0 ok, 1 missing, 2 unsupported
+```
+
+`init` refuses a non-empty target unless it is already an identical initialized
+project (idempotent re-run), never overwrites files, and embeds no media.
+`doctor` never installs packages and never runs `sudo`.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Prefer one focused issue and one draft PR per change; test and review before merging.

@@ -44,6 +44,9 @@ fn main() {
             }
         }
         Command::Init { target } => match biosdevkit::bootstrap::init(&target) {
+            Ok(files) if files.is_empty() => {
+                println!("project already initialized at {}", target.display());
+            }
             Ok(files) => {
                 println!("initialized {} files in {}", files.len(), target.display());
             }
