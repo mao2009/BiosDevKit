@@ -4,7 +4,7 @@ Manifests record hashes and metadata, never proprietary BIOS images. The synthet
 
 A future verifier must stream file bytes, calculate SHA-256 and size, and compare to the manifest. It must reject duplicate logical names, unsafe paths, mismatch, missing artifacts, and symlink escape when resolving manifest entries. `logical_name` is a label, not a filesystem path.
 
-`origin` is self-reported metadata and does **not** establish copyright ownership or provenance. Hash equality does not prove legality or full platform compatibility. No verifier CLI is implemented in this PR.
+`origin` is self-reported metadata and does **not** establish copyright ownership or provenance. Hash equality does not prove legality or full platform compatibility. A minimal CLI is now available: `biosdevkit verify-manifest <manifest> --root <dir> [--expected-size <path>=<bytes>]...`.
 
 The synthetic test now checks duplicate names and streams fixture bytes through SHA-256 and size verification. This is a test helper, **not** a filesystem-verifier CLI. Since logical names are labels, they MUST NOT be joined to directories as paths. A future file-reading verifier must reject unsafe paths and symlink escape before opening files; these filesystem tests are not yet implemented.
 
@@ -34,3 +34,14 @@ reason.
 
 No new hash implementation or dependency is used: SHA-256 verification reuses
 `artifacts::verify`.
+
+
+## CLI
+
+```
+biosdevkit verify-manifest <manifest> --root <dir> [--expected-size <path>=<bytes>]...
+```
+
+`--expected-size` is repeatable. Size is checked only for entries present in the
+supplied sizes; omission makes no size claim. Exit status is nonzero with a
+stable error message on failure.

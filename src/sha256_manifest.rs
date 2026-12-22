@@ -8,7 +8,6 @@ use crate::artifact_paths;
 use crate::artifacts;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,30 +218,30 @@ pub fn verify_manifest(
         // Pre-check components for traversal/absolute (parse already did, but safe_components too).
         // Symlink / regular / missing classification via metadata (best-effort, pre-open).
         let full = root.join(&rel);
-        match std::fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(ManifestError::Symlink {
-                        path: entry.path.clone(),
-                    });
-                }
-                if !meta.is_file() {
-                    return Err(ManifestError::NotRegularFile {
-                        path: entry.path.clone(),
-                    });
-                }
-            }
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
             Err(_) => {
                 return Err(ManifestError::MissingFile {
                     path: entry.path.clone(),
                 });
             }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(ManifestError::Symlink {
+                path: entry.path.clone(),
+            });
         }
+        if !meta.is_file() {
+            return Err(ManifestError::NotRegularFile {
+                path: entry.path.clone(),
+            });
+        }
+        let actual_size = meta.len();
 
         // Build a single-entry mapping and use safe resolution.
         let mut mapping = HashMap::new();
         mapping.insert(entry.path.clone(), rel.clone());
-        let mut file: File = match artifact_paths::open_mapped(root, &mapping, &entry.path) {
+        let file: File = match artifact_paths::open_mapped(root, &mapping, &entry.path) {
             Ok(f) => f,
             Err(detail) => {
                 // Re-classify common cases.
@@ -257,15 +256,6 @@ pub fn verify_manifest(
                 });
             }
         };
-
-        let mut bytes = Vec::new();
-        if let Err(e) = file.read_to_end(&mut bytes) {
-            return Err(ManifestError::Io {
-                path: entry.path.clone(),
-                detail: e.to_string(),
-            });
-        }
-        let actual_size = bytes.len() as u64;
 
         if let Some(sizes) = expected_sizes {
             if let Some(&expected) = sizes.get(&entry.path) {
@@ -285,7 +275,7 @@ pub fn verify_manifest(
             sha256: entry.sha256.clone(),
             byte_length: actual_size,
         };
-        let streams = HashMap::from([(entry.path.clone(), std::io::Cursor::new(bytes))]);
+        let streams = HashMap::from([(entry.path.clone(), file)]);
         if artifacts::verify(&[art], streams).is_err() {
             return Err(ManifestError::HashMismatch {
                 path: entry.path.clone(),
