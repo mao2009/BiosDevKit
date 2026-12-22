@@ -3,8 +3,10 @@ on:
   pull_request:
     paths:
       - 'schemas/test-evidence-v1.schema.json'
+      - 'schemas/test-evidence-v2.schema.json'
       - 'schemas/test-evidence-v3.schema.json'
       - 'examples/test-evidence.synthetic.json'
+      - 'examples/test-evidence-v2.synthetic.json'
       - 'examples/test-evidence-v3.synthetic.json'
       - 'tests/evidence-schema.py'
       - 'tests/evidence-v3.py'
@@ -13,8 +15,10 @@ on:
     branches: [main]
     paths:
       - 'schemas/test-evidence-v1.schema.json'
+      - 'schemas/test-evidence-v2.schema.json'
       - 'schemas/test-evidence-v3.schema.json'
       - 'examples/test-evidence.synthetic.json'
+      - 'examples/test-evidence-v2.synthetic.json'
       - 'examples/test-evidence-v3.synthetic.json'
       - 'tests/evidence-schema.py'
       - 'tests/evidence-v3.py'

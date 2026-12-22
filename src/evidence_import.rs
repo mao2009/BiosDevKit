@@ -284,7 +284,7 @@ pub fn not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
         .and_then(Value::as_str)
         .ok_or("missing result")?;
     if result != "NOT_RUN" {
-        return Err(format!("refusing non-NOT_RUN result: {result}"));
+        return Err("refusing non-NOT_RUN result".into());
     }
     let reason = value
         .get("reason")
@@ -292,6 +292,19 @@ pub fn not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
         .ok_or("missing reason")?;
     if reason.trim().is_empty() {
         return Err("empty NOT_RUN reason".into());
+    }
+    if !matches!(
+        reason,
+        "MISMATCH" | "TIMEOUT" | "INPUT_UNAVAILABLE" | "DISABLED" | "INVALID_INPUT"
+    ) {
+        return Err("unknown NOT_RUN reason code".into());
+    }
+    let source_revision = value
+        .get("source_revision")
+        .and_then(Value::as_str)
+        .ok_or("missing source_revision")?;
+    if !revision(source_revision) {
+        return Err("invalid source_revision".into());
     }
     if test_id.trim().is_empty() || platform.trim().is_empty() {
         return Err("empty test_id or platform".into());
@@ -532,5 +545,16 @@ mod tests {
             v["result"] = serde_json::json!(bad);
             assert!(not_run_from_v3(&v).is_err(), "{bad}");
         }
+        // Rejected source revisions, both when building and parsing.
+        for bad in ["", "short", &"A".repeat(40), &"g".repeat(40)] {
+            assert!(not_run_to_v3("public.single", "synthetic-target", "DISABLED", bad).is_err());
+            let mut v = value.clone();
+            v["source_revision"] = serde_json::json!(bad);
+            assert!(not_run_from_v3(&v).is_err(), "{bad}");
+        }
+        // Unknown free-form reason is refused rather than copied through.
+        let mut v = value.clone();
+        v["reason"] = serde_json::json!("arbitrary private text");
+        assert!(not_run_from_v3(&v).is_err());
     }
 }
