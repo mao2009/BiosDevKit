@@ -7,3 +7,30 @@ A future verifier must stream file bytes, calculate SHA-256 and size, and compar
 `origin` is self-reported metadata and does **not** establish copyright ownership or provenance. Hash equality does not prove legality or full platform compatibility. No verifier CLI is implemented in this PR.
 
 The synthetic test now checks duplicate names and streams fixture bytes through SHA-256 and size verification. This is a test helper, **not** a filesystem-verifier CLI. Since logical names are labels, they MUST NOT be joined to directories as paths. A future file-reading verifier must reject unsafe paths and symlink escape before opening files; these filesystem tests are not yet implemented.
+
+## Standard sha256sum manifest front-end (Issue #15, F6)
+
+`src/sha256_manifest.rs` provides a strict parser and verifier for standard
+`sha256sum` text lines of the form `<64-hex digest><space><space-or-*><path>`.
+
+Supported forms:
+- text mode: `<digest>  <path>` (two spaces)
+- binary mode: `<digest> *<path>` (space then `*`)
+
+GNU backslash-escaped filenames (lines beginning with `\`) are explicitly
+rejected with a distinct reason; they are never ambiguously interpreted.
+Full GNU compatibility is not provided; any unsupported form fails closed.
+
+An explicit root/base directory is always required. Manifest paths are resolved
+through `artifact_paths::open_mapped`, so absolute paths, `..` traversal,
+symlinks, non-regular files and missing files are rejected with distinct reasons.
+Duplicate manifest entries are rejected.
+
+Standard `sha256sum` lines carry no expected size. Size validation is performed
+only when an expected size is supplied separately (via the `expected_sizes` map);
+otherwise no size claim is made and size is not reported as verified. A supplied
+size mismatch is a distinct failure reason. Hash mismatch is also a distinct
+reason.
+
+No new hash implementation or dependency is used: SHA-256 verification reuses
+`artifacts::verify`.
