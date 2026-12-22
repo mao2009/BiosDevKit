@@ -108,6 +108,8 @@ pub fn init(target: &Path) -> Result<Vec<String>, String> {
             }
         }
         if let Err(e) = fs::write(&dest, content) {
+            // A partially written file is not in `written` yet.
+            let _ = fs::remove_file(&dest);
             rollback(&written, target);
             return Err(format!("writing {}: {e}", dest.display()));
         }
