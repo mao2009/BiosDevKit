@@ -40,6 +40,10 @@ pub enum ManifestError {
     Duplicate {
         path: String,
     },
+    EmptyManifest,
+    UnexpectedSize {
+        path: String,
+    },
     MissingFile {
         path: String,
     },
@@ -88,6 +92,13 @@ impl std::fmt::Display for ManifestError {
                 write!(f, "unsupported manifest form on line {line}: {detail}")
             }
             Self::Duplicate { path } => write!(f, "duplicate manifest entry: {path}"),
+            Self::EmptyManifest => write!(f, "manifest contains no entries"),
+            Self::UnexpectedSize { path } => {
+                write!(
+                    f,
+                    "expected size supplied for unknown manifest entry: {path}"
+                )
+            }
             Self::MissingFile { path } => write!(f, "missing file: {path}"),
             Self::Symlink { path } => write!(f, "symlink path rejected: {path}"),
             Self::NotRegularFile { path } => write!(f, "not a regular file: {path}"),
@@ -134,11 +145,17 @@ pub fn parse_manifest(manifest: &str) -> Result<Vec<ManifestEntry>, ManifestErro
                 detail: "line too short".into(),
             });
         }
-        let hash = &raw[..64];
+        // `get` also covers a multi-byte character straddling byte 64: such a
+        // line is malformed input, never a panic.
+        let Some(hash) = raw.get(..64) else {
+            return Err(ManifestError::MalformedLine {
+                line: line_no,
+                detail: "digest field is not ASCII".into(),
+            });
+        };
         if !hash
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || hash.len() != 64
         {
             return Err(ManifestError::InvalidHash { line: line_no });
         }
@@ -183,6 +200,9 @@ pub fn parse_manifest(manifest: &str) -> Result<Vec<ManifestEntry>, ManifestErro
             binary_mode,
         });
     }
+    if entries.is_empty() {
+        return Err(ManifestError::EmptyManifest);
+    }
     // Duplicate detection by path string.
     let mut seen = HashSet::new();
     for e in &entries {
@@ -212,6 +232,20 @@ pub fn verify_manifest(
     expected_sizes: Option<&HashMap<String, u64>>,
 ) -> Result<(), ManifestError> {
     let entries = parse_manifest(manifest)?;
+    if let Some(sizes) = expected_sizes {
+        let known: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        let mut unexpected: Vec<&str> = sizes
+            .keys()
+            .map(String::as_str)
+            .filter(|p| !known.contains(p))
+            .collect();
+        unexpected.sort_unstable();
+        if let Some(path) = unexpected.first() {
+            return Err(ManifestError::UnexpectedSize {
+                path: (*path).to_string(),
+            });
+        }
+    }
     for entry in entries {
         // Path safety classification already done in parse; resolve safely.
         let rel = PathBuf::from(&entry.path);
@@ -333,7 +367,90 @@ mod tests {
     #[test]
     fn rejects_malformed() {
         assert!(parse_manifest("not a manifest\n").is_err());
-        assert!(parse_manifest("").is_ok());
+        assert!(matches!(
+            parse_manifest(""),
+            Err(ManifestError::EmptyManifest)
+        ));
+        assert!(matches!(
+            parse_manifest("\n\n"),
+            Err(ManifestError::EmptyManifest)
+        ));
+    }
+
+    #[test]
+    fn multibyte_digest_prefix_is_malformed_not_a_panic() {
+        // 63 ASCII bytes then a two-byte character straddling byte 64.
+        let line = format!("{}é  a.txt\n", "a".repeat(63));
+        assert!(matches!(
+            parse_manifest(&line),
+            Err(ManifestError::MalformedLine { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn empty_manifest_fails_closed() {
+        let root = tmp();
+        let err = verify_manifest(&root, "", None).unwrap_err();
+        assert!(matches!(err, ManifestError::EmptyManifest));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unexpected_expected_size_fails() {
+        let root = tmp();
+        let data = b"hello";
+        fs::write(root.join("a.txt"), data).unwrap();
+        let manifest = format!("{}  a.txt\n", sha(data));
+        let mut sizes = HashMap::new();
+        sizes.insert("typo.txt".to_string(), 5u64);
+        let err = verify_manifest(&root, &manifest, Some(&sizes)).unwrap_err();
+        assert!(matches!(err, ManifestError::UnexpectedSize { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn multi_entry_crlf_and_binary_mode_verify() {
+        let root = tmp();
+        fs::create_dir(root.join("sub")).unwrap();
+        let a = b"alpha";
+        let b = b"beta";
+        fs::write(root.join("a.txt"), a).unwrap();
+        fs::write(root.join("sub/b.bin"), b).unwrap();
+        let manifest = format!("{}  a.txt\r\n{} *sub/b.bin\r\n", sha(a), sha(b));
+        let parsed = parse_manifest(&manifest).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[1].binary_mode);
+        assert!(verify_manifest(&root, &manifest, None).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn missing_file_fails() {
+        let root = tmp();
+        let manifest = format!("{}  absent.txt\n", sha(b"x"));
+        let err = verify_manifest(&root, &manifest, None).unwrap_err();
+        assert!(matches!(err, ManifestError::MissingFile { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn intermediate_symlink_escape_fails_closed() {
+        use std::os::unix::fs::symlink;
+        let root = tmp();
+        let outside = tmp();
+        let data = b"secret";
+        fs::write(outside.join("data"), data).unwrap();
+        symlink(&outside, root.join("sub")).unwrap();
+        let manifest = format!("{}  sub/data\n", sha(data));
+        let err = verify_manifest(&root, &manifest, None).unwrap_err();
+        assert!(matches!(err, ManifestError::Resolution { .. }));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

@@ -65,10 +65,15 @@ fn main() {
             };
             let mut sizes: HashMap<String, u64> = HashMap::new();
             for spec in &expected_size {
-                match spec.split_once('=') {
+                match spec.rsplit_once('=') {
                     Some((path, bytes)) => match bytes.parse::<u64>() {
                         Ok(n) => {
-                            sizes.insert(path.to_string(), n);
+                            if sizes.insert(path.to_string(), n).is_some() {
+                                eprintln!(
+                                    "manifest verification failed: duplicate expected size for {path}"
+                                );
+                                std::process::exit(1);
+                            }
                         }
                         Err(_) => {
                             eprintln!(

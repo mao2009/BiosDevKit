@@ -2,11 +2,11 @@
 
 Manifests record hashes and metadata, never proprietary BIOS images. The synthetic fixture represents an **empty byte sequence**, whose SHA-256 digest is public and deterministic.
 
-A future verifier must stream file bytes, calculate SHA-256 and size, and compare to the manifest. It must reject duplicate logical names, unsafe paths, mismatch, missing artifacts, and symlink escape when resolving manifest entries. `logical_name` is a label, not a filesystem path.
+The verifier streams file bytes, calculates SHA-256 and size, and compares to the manifest. It must reject duplicate logical names, unsafe paths, mismatch, missing artifacts, and symlink escape when resolving manifest entries. `logical_name` is a label, not a filesystem path.
 
 `origin` is self-reported metadata and does **not** establish copyright ownership or provenance. Hash equality does not prove legality or full platform compatibility. A minimal CLI is now available: `biosdevkit verify-manifest <manifest> --root <dir> [--expected-size <path>=<bytes>]...`.
 
-The synthetic test now checks duplicate names and streams fixture bytes through SHA-256 and size verification. This is a test helper, **not** a filesystem-verifier CLI. Since logical names are labels, they MUST NOT be joined to directories as paths. A future file-reading verifier must reject unsafe paths and symlink escape before opening files; these filesystem tests are not yet implemented.
+The synthetic test checks duplicate names and streams fixture bytes through SHA-256 and size verification. Since logical names are labels, they MUST NOT be joined to directories as paths. The file-reading verifier rejects unsafe paths and symlink escape before opening files, and filesystem tests cover valid and malicious temporary directories.
 
 ## Standard sha256sum manifest front-end (Issue #15, F6)
 
@@ -46,6 +46,9 @@ No new hash implementation or dependency is used: SHA-256 verification reuses
 biosdevkit verify-manifest <manifest> --root <dir> [--expected-size <path>=<bytes>]...
 ```
 
-`--expected-size` is repeatable. Size is checked only for entries present in the
-supplied sizes; omission makes no size claim. Exit status is nonzero with a
-stable error message on failure.
+`--expected-size` is repeatable and takes `PATH=BYTES` (the last `=` separates
+path from size). Every supplied path must match a manifest entry, and a path may
+be supplied only once; otherwise verification fails. Size is checked only when
+supplied; omission makes no size claim. An empty manifest is an error. Exit
+status is nonzero with a path-scoped error message on failure; the exact OS
+detail text is not stable.
