@@ -7,9 +7,9 @@ The four result statuses are intentionally distinct:
 - `BLOCKED`: execution could not safely proceed due to missing preconditions.
 - `SKIP`: intentionally excluded by selection/configuration.
 
-Consumers must not treat `BLOCKED` and `SKIP` as successful execution. Future semantic validation should require a non-empty `reason` for BLOCKED, SKIP and FAIL. `source_revision` must eventually be a verifiable commit/release identifier; synthetic examples are clearly labeled. No runner or report generator is implemented in this PR.
+Consumers must not treat `BLOCKED` and `SKIP` as successful execution. Semantic validation requires a non-empty `reason` for BLOCKED, SKIP and FAIL; schema v1 enforces this. `source_revision` must eventually be a verifiable commit/release identifier; synthetic examples are clearly labeled. No runner or report generator is implemented in this PR.
 
-Schema v1 now enforces a non-whitespace `reason` on FAIL, BLOCKED and SKIP. Aggregators MUST count only `PASS` as successful execution; BLOCKED/SKIP MUST be reported separately, and neither can increment an executed-pass count. A future runner must record an immutable source revision, runner version, environment, timestamps and artifact/trace references for reproducibility. No aggregation implementation is present yet.
+Schema v1 now enforces a non-whitespace `reason` on FAIL, BLOCKED and SKIP. Aggregators MUST count only `PASS` as successful execution; BLOCKED/SKIP MUST be reported separately, and neither can increment an executed-pass count. A future runner must record an immutable source revision, runner version, environment, timestamps and artifact/trace references for reproducibility. Aggregation is implemented in `src/evidence.rs`: default mode counts each status separately, and required mode rejects any non-PASS outcome.
 
 ## Trust levels (in-memory only)
 
@@ -36,5 +36,7 @@ Consistency rules:
 - every caller-supplied required result must be present; a missing required result is an error.
 - an empty required set is an error (not an implicit all-pass).
 - `trust` is positional-parallel to `records` (same length); a mismatched length is an error.
+- required-ID membership is read from the positional `RecordTrust::test_id`, so callers must keep that label truthful.
+- PASS is not yet gated on a minimum trust level; only authenticated-identity consistency is enforced.
 
 Default mode (`aggregate`) is unchanged.

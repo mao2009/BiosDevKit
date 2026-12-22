@@ -57,11 +57,8 @@ pub struct Summary {
     pub skip: usize,
 }
 
-/// Aggregate already validated records; parsing Test Evidence JSON is out of scope.
-/// Callers must validate schema and map `result`/`reason` without coercing SKIP/BLOCKED to PASS.
-/// Aggregate trusted records; Test Evidence JSON parsing/validation is not implemented here.
-/// The caller must never map BLOCKED or SKIP to PASS.
-/// Aggregate records in default mode. Parsing Test Evidence JSON is out of scope.
+/// Aggregate records in default mode. Parsing Test Evidence JSON is out of
+/// scope; callers must never map BLOCKED or SKIP to PASS.
 pub fn aggregate(records: &[Record<'_>]) -> Result<Summary, String> {
     aggregate_impl(records, None, None)
 }
@@ -94,7 +91,8 @@ fn aggregate_impl(
             return Err(format!("record[{index}]: missing reason"));
         }
         if let Some(trust) = trust {
-            if let Some(t) = trust.get(index) {
+            {
+                let t = &trust[index];
                 if t.identity_trust == IdentityTrust::Authenticated
                     && t.trust_level != TrustLevel::AuthenticatedProducer
                 {
@@ -255,6 +253,21 @@ mod tests {
     #[test]
     fn default_mode_unchanged_empty_batch() {
         assert_eq!(aggregate(&[]).unwrap(), Summary::default());
+    }
+    #[test]
+    fn trust_length_must_match_records() {
+        let r = rec(Status::Pass, None);
+        assert!(aggregate_required(&[r], &["t1"], &[]).is_err());
+    }
+    #[test]
+    fn authenticated_producer_can_claim_authenticated_identity() {
+        let r = rec(Status::Pass, None);
+        let t = trust(
+            "t1",
+            TrustLevel::AuthenticatedProducer,
+            IdentityTrust::Authenticated,
+        );
+        assert!(aggregate_required(&[r], &["t1"], &[t]).is_ok());
     }
     #[test]
     fn self_declared_never_authenticated() {
