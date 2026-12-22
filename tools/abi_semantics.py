@@ -127,7 +127,7 @@ def validate_semantics(doc):
     # uniqueness within each set is inherent (set), but duplicate in source? check raw list uniqueness
     for key in ("preserved", "clobbered"):
         values = flags.get(key, [])
-        if isinstance(values, list):
+        if isinstance(values, list) and all(isinstance(v, str) for v in values):
             if len(values) != len(set(values)):
                 errors.append(f"duplicate flag in flags.{key}")
     both = sets.get("preserved", set()) & sets.get("clobbered", set())
