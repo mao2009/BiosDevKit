@@ -10,3 +10,30 @@ The four result statuses are intentionally distinct:
 Consumers must not treat `BLOCKED` and `SKIP` as successful execution. Future semantic validation should require a non-empty `reason` for BLOCKED, SKIP and FAIL. `source_revision` must eventually be a verifiable commit/release identifier; synthetic examples are clearly labeled. No runner or report generator is implemented in this PR.
 
 Schema v1 now enforces a non-whitespace `reason` on FAIL, BLOCKED and SKIP. Aggregators MUST count only `PASS` as successful execution; BLOCKED/SKIP MUST be reported separately, and neither can increment an executed-pass count. A future runner must record an immutable source revision, runner version, environment, timestamps and artifact/trace references for reproducibility. No aggregation implementation is present yet.
+
+## Trust levels (in-memory only)
+
+Trust is an adjudication concept and is not serialized into Test Evidence v1 or v2
+(`additionalProperties: false`); those schemas remain unchanged. Trust metadata lives
+only in memory via `RecordTrust`.
+
+Levels, from weakest to strongest:
+
+- `FormatOnly`: only format/schema shape was checked.
+- `ArtifactHashResolved`: an artifact hash was resolved, but no producer was authenticated.
+- `AuthenticatedProducer`: an authenticated producer made the claim.
+
+Consistency rules:
+
+- an `Authenticated` identity requires `AuthenticatedProducer` trust level.
+- a self-declared identity is never authenticated.
+
+## Required aggregation mode
+
+`Mode::Required` (entry point `aggregate_required`) enforces:
+
+- every record must be `PASS`; any non-PASS is an error.
+- every caller-supplied required result must be present; a missing required result is an error.
+- an empty required set is an error (not an implicit all-pass).
+
+Default mode (`aggregate`) is unchanged.

@@ -337,17 +337,11 @@ mod tests {
                 assert!(crate::evidence::aggregate(&[
                     crate::evidence::Record {
                         status: crate::evidence::Status::Pass,
-                        reason: None,
-                        test_id: "t",
-                        trust_level: crate::evidence::TrustLevel::FormatOnly,
-                        identity_trust: crate::evidence::IdentityTrust::DeclaredNotAttested,
+                        reason: None
                     },
                     crate::evidence::Record {
                         status: crate::evidence::Status::Fail,
-                        reason: Some("MISMATCH"),
-                        test_id: "t",
-                        trust_level: crate::evidence::TrustLevel::FormatOnly,
-                        identity_trust: crate::evidence::IdentityTrust::DeclaredNotAttested,
+                        reason: Some("MISMATCH")
                     },
                 ])
                 .is_ok());
