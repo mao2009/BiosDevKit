@@ -191,12 +191,10 @@ impl ObservationRecord {
                 return Err(format!("unknown state key: {key}"));
             }
         }
-        // measure point coverage: when state_keys non-empty, covers must be declared
-        if !self.state_keys.is_empty() {
-            for field in &self.measurement_point.covers {
-                if !self.state_keys.iter().any(|k| k == field) {
-                    return Err(format!("undeclared measurement point field: {field}"));
-                }
+        // measure point coverage: every covered field must be adapter-declared
+        for field in &self.measurement_point.covers {
+            if !self.state_keys.iter().any(|k| k == field) {
+                return Err(format!("undeclared measurement point field: {field}"));
             }
         }
         // coverage: claimed fields must be covered by measurement point
@@ -291,8 +289,71 @@ mod tests {
         );
         assert_eq!(rec.before.get("sp"), Some(&StateValue::NotMeasured));
         assert!(rec.verify().is_ok());
-        // round-trip via canonical marker
-        assert!(rec.canonical_string().contains("not_measured"));
+        // Round-trip: decode the canonical text and compare canonical forms.
+        let encoded = rec.canonical_string();
+        let decoded = decode(&encoded);
+        assert_eq!(decoded.canonical_string(), encoded);
+        assert!(decoded.verify().is_ok());
+        assert_eq!(decoded.before.get("sp"), Some(&StateValue::NotMeasured));
+    }
+
+    /// Test-only decoder for the canonical text (the crate has no Deserialize
+    /// impl by design; this proves the encoding is lossless).
+    fn decode(canonical: &str) -> ObservationRecord {
+        fn state(v: &serde_json::Value) -> StateValue {
+            if v.get("not_measured").is_some() {
+                StateValue::NotMeasured
+            } else {
+                StateValue::Measured(v["measured"].clone())
+            }
+        }
+        fn state_map(v: &serde_json::Value) -> BTreeMap<String, StateValue> {
+            v.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), state(v)))
+                .collect()
+        }
+        fn opt_state(v: &serde_json::Value) -> Option<StateValue> {
+            if v.is_null() {
+                None
+            } else {
+                Some(state(v))
+            }
+        }
+        let v: serde_json::Value = serde_json::from_str(canonical).unwrap();
+        let rec = ObservationRecord::new(
+            serde_json::from_value(v["state_keys"].clone()).unwrap(),
+            state_map(&v["requested_inputs"]),
+            state_map(&v["echoed_inputs"]),
+            state_map(&v["before"]),
+            state_map(&v["after"]),
+            MeasurementPoint {
+                name: v["measurement_point"]["name"].as_str().unwrap().into(),
+                covers: serde_json::from_value(v["measurement_point"]["covers"].clone()).unwrap(),
+            },
+            serde_json::from_value(v["covered_fields"].clone()).unwrap(),
+        )
+        .with_pair(
+            v["pair_key"].as_str().map(str::to_string),
+            opt_state(&v["pair_expected"]),
+            opt_state(&v["pair_observed"]),
+        );
+        rec
+    }
+
+    #[test]
+    fn measurement_point_cannot_claim_undeclared_field() {
+        let rec = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&["sp"]),
+            BTreeSet::from(["sp".into()]),
+        );
+        assert!(rec.verify().is_err());
     }
 
     #[test]
@@ -307,6 +368,21 @@ mod tests {
             BTreeSet::new(),
         );
         rec.digest = "0".repeat(64);
+        assert!(rec.verify().is_err());
+        // Mutating a data field without resealing is also refused.
+        let mut rec = ObservationRecord::new(
+            vec!["sp".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([("sp".into(), StateValue::NotMeasured)]),
+            BTreeMap::new(),
+            point(&["sp"]),
+            BTreeSet::new(),
+        );
+        rec.before.insert(
+            "sp".into(),
+            StateValue::Measured(serde_json::json!("changed")),
+        );
         assert!(rec.verify().is_err());
     }
 
