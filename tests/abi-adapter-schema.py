@@ -23,6 +23,13 @@ for platform in ("pce", "mcd"):
     contradictory = copy.deepcopy(legacy)
     contradictory["flags"]["clobbered"].append(contradictory["flags"]["preserved"][0])
     assert validate_semantics(contradictory), f"v1 {platform}: contradictory flags accepted"
+    # JSON numeric equality keeps 1.0 on the v1 path; a boolean must not be v1.
+    numeric = copy.deepcopy(legacy)
+    numeric["schema_version"] = 1.0
+    assert not validate_semantics(numeric), f"v1 {platform}: numeric version rejected"
+    boolean = copy.deepcopy(legacy)
+    boolean["schema_version"] = True
+    assert validate_semantics(boolean), f"v1 {platform}: boolean version treated as v1"
 for platform in ("pce", "mcd", "arm60"):
     original = json.loads((ROOT / f"examples/abi-adapter-v2-{platform}.synthetic.json").read_text())
     v.validate(original)
