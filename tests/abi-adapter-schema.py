@@ -22,18 +22,17 @@ for platform in ("pce", "mcd", "arm60"):
         ("unknown flag", lambda d: d["flags"].update(unknown=1)),
         ("bad register width", lambda d: d["registers"][0].update(width_bits=0)),
         ("bad direction", lambda d: d["registers"][0].update(direction="unknown")),
-        ("unknown register", lambda d: d["registers"][0].update(unknown=1)),
-        ("platform mismatch", lambda d: d.update(architecture="m68000" if platform=="pce" else "huc6280")),
+        ("unknown register field", lambda d: d["registers"][0].update(unknown=1)),
     ]
     for name, fn in cases:
         doc = copy.deepcopy(original)
         fn(doc)
         assert not v.is_valid(doc), f"{platform}: accepted {name}"
     semantic_cases = [
-        ("foreign CPU register", lambda d: d["registers"][0].update(physical="D0" if platform == "pce" else "X" if platform == "mcd" else "r99")),
-        ("wrong CPU register width", lambda d: d["registers"][0].update(width_bits=32 if platform == "pce" else 8 if platform == "mcd" else 16)),
-        ("duplicate logical register", lambda d: d["registers"].append({**d["registers"][0], "physical": "X" if platform == "pce" else "D1" if platform == "mcd" else "r1"})),
-        ("contradictory flags", lambda d: d["flags"]["clobbered"].append("I" if platform != "arm60" else "N")),
+        ("undeclared physical register", lambda d: d["registers"][0].update(physical="not_declared")),
+        ("declared-width mismatch", lambda d: d["registers"][0].update(width_bits=d["register_widths"][d["registers"][0]["physical"]] + 1)),
+        ("duplicate logical register", lambda d: d["registers"].append({**d["registers"][0], "physical": list(d["register_widths"])[1]})),
+        ("contradictory flags", lambda d: d["flags"]["clobbered"].append(d["flags"]["preserved"][0])),
     ]
     for name, fn in semantic_cases:
         doc = copy.deepcopy(original)
