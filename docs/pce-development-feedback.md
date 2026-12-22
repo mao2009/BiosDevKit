@@ -341,11 +341,16 @@ parser must take an explicit root/base directory; manifests are not uniform:
 some list paths relative to the manifest directory (`docs/evidence/1024-laneC-t1irq/MANIFEST.sha256`),
 others list repository-relative paths (`docs/evidence/1215-mb42-realcore/MANIFEST.sha256`).
 Reject absolute paths, traversal, duplicates, malformed lines, symlinks and
-non-regular files. Do not add a new hash implementation.
+non-regular files. Do not add a new hash implementation. Standard
+`sha256sum` lines carry only the hash and filename, so hash verification and
+safe path resolution are the standard-format checks; size validation applies
+only when an expected size is supplied separately.
 
 **Acceptance criteria.** Valid manifest verifies for both path forms under an
-explicit root; wrong hash, size mismatch, duplicate entry, path escape and
-symlink are refused with distinct reasons.
+explicit root; wrong hash, duplicate entry, path escape and symlink are refused
+with distinct reasons; size mismatch is refused only when an expected size is
+supplied separately; missing size information is never reported as
+size-verified.
 
 **Not shared.** PCE's evidence directory layout or file naming policy.
 
