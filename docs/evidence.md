@@ -6,6 +6,7 @@ The four result statuses are intentionally distinct:
 - `FAIL`: executed and contradicted expectations.
 - `BLOCKED`: execution could not safely proceed due to missing preconditions.
 - `SKIP`: intentionally excluded by selection/configuration.
+- `NOT_RUN`: neither executed nor intentionally skipped; requires a reason and is aggregated separately.
 
 Consumers must not treat `BLOCKED` and `SKIP` as successful execution. Future semantic validation should require a non-empty `reason` for BLOCKED, SKIP and FAIL. `source_revision` must eventually be a verifiable commit/release identifier; synthetic examples are clearly labeled. No runner or report generator is implemented in this PR.
 

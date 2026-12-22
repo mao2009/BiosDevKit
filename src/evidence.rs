@@ -5,6 +5,7 @@ pub enum Status {
     Fail,
     Blocked,
     Skip,
+    NotRun,
 }
 #[derive(Debug)]
 pub struct Record<'a> {
@@ -18,6 +19,7 @@ pub struct Summary {
     pub fail: usize,
     pub blocked: usize,
     pub skip: usize,
+    pub not_run: usize,
 }
 /// Aggregate already validated records; parsing Test Evidence JSON is out of scope.
 /// Callers must validate schema and map `result`/`reason` without coercing SKIP/BLOCKED to PASS.
@@ -35,6 +37,7 @@ pub fn aggregate(records: &[Record<'_>]) -> Result<Summary, String> {
             Status::Fail => summary.fail += 1,
             Status::Blocked => summary.blocked += 1,
             Status::Skip => summary.skip += 1,
+            Status::NotRun => summary.not_run += 1,
         }
     }
     Ok(summary)
@@ -69,7 +72,8 @@ mod tests {
                 pass: 1,
                 fail: 1,
                 blocked: 1,
-                skip: 1
+                skip: 1,
+                not_run: 0
             }
         );
     }
@@ -84,7 +88,7 @@ mod tests {
     }
     #[test]
     fn nonpass_statuses_require_explanation() {
-        for status in [Status::Fail, Status::Blocked, Status::Skip] {
+        for status in [Status::Fail, Status::Blocked, Status::Skip, Status::NotRun] {
             for reason in [None, Some(""), Some("  ")] {
                 assert!(aggregate(&[Record { status, reason }]).is_err());
             }
@@ -120,7 +124,7 @@ mod tests {
             },
         ];
         let s = aggregate(&records).unwrap();
-        assert_eq!(s.total, s.pass + s.fail + s.blocked + s.skip);
+        assert_eq!(s.total, s.pass + s.fail + s.blocked + s.skip + s.not_run);
         assert_eq!(s.pass, 2);
     }
 }
