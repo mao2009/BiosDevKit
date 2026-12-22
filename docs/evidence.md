@@ -37,6 +37,8 @@ Consistency rules:
 - an empty required set is an error (not an implicit all-pass).
 - `trust` is positional-parallel to `records` (same length); a mismatched length is an error.
 - required-ID membership is read from the positional `RecordTrust::test_id`, so callers must keep that label truthful.
+- required and trust IDs must be non-empty and unique; duplicates are an error, not a silent collapse.
+- `RecordTrust::new` rejects an authenticated identity above the recorded trust level.
 - PASS is not yet gated on a minimum trust level; only authenticated-identity consistency is enforced.
 
 Default mode (`aggregate`) is unchanged.
