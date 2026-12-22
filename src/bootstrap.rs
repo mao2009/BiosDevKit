@@ -321,7 +321,9 @@ mod tests {
 
     #[test]
     fn template_workflow_is_read_only_and_pinned() {
-        let wf = include_str!("../templates/bootstrap/.github/workflows/ci.yml");
+        // A Windows checkout may materialize the template with CRLF.
+        let wf =
+            include_str!("../templates/bootstrap/.github/workflows/ci.yml").replace("\r\n", "\n");
         assert!(wf.contains("permissions:\n  contents: read"), "{wf}");
         for line in wf
             .lines()
