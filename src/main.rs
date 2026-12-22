@@ -17,6 +17,14 @@ enum Command {
     About,
     /// Validate Trace Event v1 JSONL from a file or standard input (-).
     ValidateTrace { input: String },
+    /// Verify a standard sha256sum manifest against files under a root directory.
+    VerifyManifest {
+        manifest: String,
+        #[arg(long)]
+        root: std::path::PathBuf,
+        #[arg(long = "expected-size", value_name = "PATH=BYTES")]
+        expected_size: Vec<String>,
+    },
 }
 
 fn main() {
@@ -35,6 +43,62 @@ fn main() {
                 Ok(count) => println!("validated {count} trace events"),
                 Err(error) => {
                     eprintln!("trace validation failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::VerifyManifest {
+            manifest,
+            root,
+            expected_size,
+        } => {
+            use std::collections::HashMap;
+            use std::fs;
+            let manifest_text = match fs::read_to_string(&manifest) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!(
+                        "manifest verification failed: could not read manifest {manifest}: {e}"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let mut sizes: HashMap<String, u64> = HashMap::new();
+            for spec in &expected_size {
+                match spec.rsplit_once('=') {
+                    Some((path, bytes)) => match bytes.parse::<u64>() {
+                        Ok(n) => {
+                            if sizes.insert(path.to_string(), n).is_some() {
+                                eprintln!(
+                                    "manifest verification failed: duplicate expected size for {path}"
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "manifest verification failed: invalid expected size in {spec}"
+                            );
+                            std::process::exit(1);
+                        }
+                    },
+                    None => {
+                        eprintln!(
+                            "manifest verification failed: expected-size must be PATH=BYTES, got {spec}"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let expected = if expected_size.is_empty() {
+                None
+            } else {
+                Some(&sizes)
+            };
+            match biosdevkit::sha256_manifest::verify_manifest(&root, &manifest_text, expected) {
+                Ok(()) => println!("manifest verified successfully"),
+                Err(e) => {
+                    eprintln!("manifest verification failed: {e}");
                     std::process::exit(1);
                 }
             }
@@ -72,6 +136,24 @@ mod tests {
             Cli::try_parse_from(["biosdevkit", "validate-trace", "-"]),
             Ok(Cli {
                 command: Command::ValidateTrace { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn verify_manifest_command_parses() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "biosdevkit",
+                "verify-manifest",
+                "m.txt",
+                "--root",
+                "/tmp/r",
+                "--expected-size",
+                "a.txt=5",
+            ]),
+            Ok(Cli {
+                command: Command::VerifyManifest { .. }
             })
         ));
     }
