@@ -26,6 +26,10 @@ through `artifact_paths::open_mapped`, so absolute paths, `..` traversal,
 symlinks, non-regular files and missing files are rejected with distinct reasons.
 Duplicate manifest entries are rejected.
 
+Safe resolution is currently implemented only on Linux x86_64/aarch64 (#15).
+On other platforms manifest verification fails closed with an explicit
+unsupported-resolution error; it does not fall back to unsafe path handling.
+
 Standard `sha256sum` lines carry no expected size. Size validation is performed
 only when an expected size is supplied separately (via the `expected_sizes` map);
 otherwise no size claim is made and size is not reported as verified. A supplied

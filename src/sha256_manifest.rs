@@ -337,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn valid_manifest_verifies_manifest_relative() {
         let root = tmp();
         let data = b"hello";
@@ -348,6 +349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn valid_manifest_verifies_repo_relative() {
         let root = tmp();
         fs::create_dir(root.join("sub")).unwrap();
@@ -360,6 +362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn wrong_hash_fails() {
         let root = tmp();
         fs::write(root.join("a.txt"), b"hello").unwrap();
@@ -436,6 +439,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn size_mismatch_only_with_supplied_size() {
         let root = tmp();
         let data = b"hello";
@@ -457,6 +461,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn verification_fails_closed_without_safe_resolution() {
+        let root = tmp();
+        let data = b"hello";
+        fs::write(root.join("a.txt"), data).unwrap();
+        let manifest = format!("{}  a.txt\n", sha(data));
+        let err = verify_manifest(&root, &manifest, None).unwrap_err();
+        assert!(matches!(err, ManifestError::Resolution { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn nonregular_file_fails() {
         let root = tmp();
         fs::create_dir(root.join("dir")).unwrap();
