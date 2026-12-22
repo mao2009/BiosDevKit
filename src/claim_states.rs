@@ -3,6 +3,10 @@
 //! This module deliberately cannot represent `VERIFIED` or any
 //! release-eligibility state. Adapter-declared field names are opaque data:
 //! the core never interprets them as CPU registers, axes, or slot tables.
+//!
+//! `ClaimState::Observed` is a plain value: only [`adjudicate_claim`] checks
+//! the evidence behind it. Consumers must treat a state that did not come from
+//! the adjudicator as unadjudicated data, never as a verified claim.
 
 /// Per-field claim state. `VERIFIED` and release eligibility are deliberately
 /// absent and cannot be constructed.
@@ -177,16 +181,19 @@ mod tests {
 
     #[test]
     fn verified_is_unrepresentable() {
-        // Compile-time guarantee: no ClaimState::Verified variant exists.
-        let states = [
-            ClaimState::NotMeasured,
-            ClaimState::SourceClaim,
-            ClaimState::StaticClaim,
-            ClaimState::Hypothesis,
-            ClaimState::Observed,
-            ClaimState::Blocked,
-        ];
-        assert_eq!(states.len(), 6);
+        // Exhaustive match without a wildcard: adding a `Verified`-like variant
+        // breaks compilation here instead of passing silently.
+        fn describe(state: ClaimState) -> &'static str {
+            match state {
+                ClaimState::NotMeasured
+                | ClaimState::SourceClaim
+                | ClaimState::StaticClaim
+                | ClaimState::Hypothesis
+                | ClaimState::Observed
+                | ClaimState::Blocked => state.as_str(),
+            }
+        }
+        assert_eq!(describe(ClaimState::Observed), "OBSERVED");
     }
 
     #[test]
@@ -249,6 +256,14 @@ mod tests {
 
     #[test]
     fn dev_pass_as_abi_pass_fails_closed() {
+        // Each property alone is not a promotion.
+        let mut c = base_observed();
+        c.dev_pass = true;
+        assert_eq!(adjudicate_claim(&c).unwrap(), ClaimState::Observed);
+        let mut c = base_observed();
+        c.abi_pass = true;
+        assert_eq!(adjudicate_claim(&c).unwrap(), ClaimState::Observed);
+        // Only DEV PASS standing in for ABI PASS is forbidden.
         let mut c = base_observed();
         c.dev_pass = true;
         c.abi_pass = true;
@@ -306,6 +321,22 @@ mod tests {
             adjudicate_claim(&c).unwrap_err(),
             RefusalReason::MissingReason
         );
+        let mut c = base_observed();
+        c.reason = Some("   ".into());
+        assert_eq!(
+            adjudicate_claim(&c).unwrap_err(),
+            RefusalReason::MissingReason
+        );
+    }
+
+    #[test]
+    fn blocked_with_reason_is_allowed() {
+        let c = Claim {
+            requested: ClaimState::Blocked,
+            reason: Some("waiting on hardware".into()),
+            ..base_observed()
+        };
+        assert_eq!(adjudicate_claim(&c).unwrap(), ClaimState::Blocked);
     }
 
     #[test]
