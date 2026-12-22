@@ -106,12 +106,6 @@ pub struct Claim {
     pub cross_axis: bool,
 }
 
-impl Claim {
-    pub fn adjudicate(&self) -> Result<ClaimState, RefusalReason> {
-        adjudicate_claim(self)
-    }
-}
-
 /// Fail-closed adjudication of a proposed claim.
 pub fn adjudicate_claim(claim: &Claim) -> Result<ClaimState, RefusalReason> {
     match claim.requested {
@@ -157,11 +151,6 @@ pub fn adjudicate_claim(claim: &Claim) -> Result<ClaimState, RefusalReason> {
         }
         other => Ok(other),
     }
-}
-
-/// Convenience alias.
-pub fn adjudicate(claim: &Claim) -> Result<ClaimState, RefusalReason> {
-    adjudicate_claim(claim)
 }
 
 #[cfg(test)]
