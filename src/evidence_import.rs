@@ -236,6 +236,104 @@ pub fn import<A: EvidenceAdapter>(
     Ok(output)
 }
 
+/// Build a Test Evidence v3 JSON record from an `ImportedRecord::NotRun`.
+/// The result is always `NOT_RUN`; it is never `PASS`, `SKIP`, or `BLOCKED`.
+pub fn not_run_to_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
+    json!({
+        "schema_version": 3,
+        "test_id": test_id,
+        "platform": platform,
+        "result": "NOT_RUN",
+        "reason": reason_code,
+        "source_revision": "not-run",
+        "observations": []
+    })
+}
+
+/// Parse a Test Evidence v3 JSON record into `ImportedRecord::NotRun`.
+/// Only `result == "NOT_RUN"` is accepted; PASS/SKIP/BLOCKED are rejected.
+pub fn not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
+    if value.get("schema_version").and_then(Value::as_u64) != Some(3) {
+        return Err("invalid Test Evidence v3 schema_version".into());
+    }
+    let test_id = value
+        .get("test_id")
+        .and_then(Value::as_str)
+        .ok_or("missing test_id")?;
+    let platform = value
+        .get("platform")
+        .and_then(Value::as_str)
+        .ok_or("missing platform")?;
+    let result = value
+        .get("result")
+        .and_then(Value::as_str)
+        .ok_or("missing result")?;
+    if result != "NOT_RUN" {
+        return Err(format!("refusing non-NOT_RUN result: {result}"));
+    }
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or("missing reason")?;
+    if reason.trim().is_empty() {
+        return Err("empty NOT_RUN reason".into());
+    }
+    if test_id.trim().is_empty() || platform.trim().is_empty() {
+        return Err("empty test_id or platform".into());
+    }
+    Ok(ImportedRecord::NotRun {
+        test_id: test_id.to_string(),
+        platform: platform.to_string(),
+        reason_code: reason.to_string(),
+    })
+}
+
+/// Variant accepting an `ImportedRecord`.
+pub fn imported_record_not_run_to_v3(record: &ImportedRecord) -> Result<Value, String> {
+    match record {
+        ImportedRecord::NotRun {
+            test_id,
+            platform,
+            reason_code,
+        } => Ok(not_run_to_v3(test_id, platform, reason_code)),
+        _ => Err("not a NotRun record".into()),
+    }
+}
+
+/// Variant alias returning imported record.
+pub fn imported_record_not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
+    not_run_from_v3(value)
+}
+
+// Aliases for discoverability.
+pub fn serialize_not_run_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
+    not_run_to_v3(test_id, platform, reason_code)
+}
+pub fn deserialize_not_run_v3(value: &Value) -> Result<ImportedRecord, String> {
+    not_run_from_v3(value)
+}
+pub fn build_not_run_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
+    not_run_to_v3(test_id, platform, reason_code)
+}
+pub fn parse_not_run_v3(value: &Value) -> Result<ImportedRecord, String> {
+    not_run_from_v3(value)
+}
+pub fn to_v3_not_run(test_id: &str, platform: &str, reason_code: &str) -> Value {
+    not_run_to_v3(test_id, platform, reason_code)
+}
+pub fn from_v3_not_run(value: &Value) -> Result<ImportedRecord, String> {
+    not_run_from_v3(value)
+}
+
+impl ImportedRecord {
+    pub fn to_v3_json(&self) -> Result<Value, String> {
+        imported_record_not_run_to_v3(self)
+    }
+    pub fn from_v3_json(value: &Value) -> Result<Self, String> {
+        not_run_from_v3(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +538,29 @@ mod tests {
     fn ignored_sink_error_cannot_turn_partial_evidence_into_success() {
         let catalog = [registered("single", RunnerScope::Synthetic)];
         assert!(import(&IgnoreRejection, &json!({}), &catalog).is_err());
+    }
+
+    #[test]
+    fn not_run_v3_round_trip() {
+        let record = ImportedRecord::NotRun {
+            test_id: "public.single".into(),
+            platform: "synthetic-target".into(),
+            reason_code: "DISABLED".into(),
+        };
+        let value = imported_record_not_run_to_v3(&record).unwrap();
+        assert_eq!(value["result"], "NOT_RUN");
+        assert_ne!(value["result"], "PASS");
+        assert_ne!(value["result"], "SKIP");
+        assert_ne!(value["result"], "BLOCKED");
+        let parsed = not_run_from_v3(&value).unwrap();
+        assert!(
+            matches!(parsed, ImportedRecord::NotRun { reason_code, .. } if reason_code == "DISABLED")
+        );
+        // Rejected results.
+        for bad in ["PASS", "SKIP", "BLOCKED", "FAIL"] {
+            let mut v = value.clone();
+            v["result"] = serde_json::json!(bad);
+            assert!(not_run_from_v3(&v).is_err(), "{bad}");
+        }
     }
 }

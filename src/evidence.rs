@@ -127,4 +127,24 @@ mod tests {
         assert_eq!(s.total, s.pass + s.fail + s.blocked + s.skip + s.not_run);
         assert_eq!(s.pass, 2);
     }
+
+    #[test]
+    fn not_run_counted_separately_and_not_executed() {
+        let records = [
+            Record {
+                status: Status::Pass,
+                reason: None,
+            },
+            Record {
+                status: Status::NotRun,
+                reason: Some("DISABLED"),
+            },
+        ];
+        let s = aggregate(&records).unwrap();
+        assert_eq!(s.total, 2);
+        assert_eq!(s.pass, 1);
+        assert_eq!(s.not_run, 1);
+        // NOT_RUN is not part of executed/pass/fail/blocked/skip counts.
+        assert_eq!(s.pass + s.fail + s.blocked + s.skip, 1);
+    }
 }

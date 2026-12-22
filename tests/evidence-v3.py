@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Validate Test Evidence v3 NOT_RUN schema, fixture, and fail-closed negatives."""
-import copy
 import json
 from pathlib import Path
 from jsonschema import Draft202012Validator
@@ -26,16 +25,14 @@ for reason in (None, "", "   "):
         invalid.pop("reason", None)
     assert not validator.is_valid(invalid), (reason,)
 
+# A PASS result remains schema-valid (reason optional).
+passing = dict(fixture, result="PASS")
+passing.pop("reason", None)
+assert validator.is_valid(passing)
+
 # v1/v2 fixtures must not be silently interpreted as v3
 for name in ("examples/test-evidence.synthetic.json", "examples/test-evidence-v2.synthetic.json"):
     old = json.loads((ROOT / name).read_text(encoding="utf-8"))
     assert not validator.is_valid(old), name
-
-# NOT_RUN is never PASS or SKIP
-for bad in ("PASS", "SKIP"):
-    invalid = dict(fixture, result=bad)
-    if bad in ("FAIL", "BLOCKED", "SKIP"):
-        invalid["reason"] = "documented explanation"
-    assert not validator.is_valid(invalid) or invalid["result"] != "NOT_RUN"
 
 print("v3 NOT_RUN schema and synthetic negative tests PASS")
