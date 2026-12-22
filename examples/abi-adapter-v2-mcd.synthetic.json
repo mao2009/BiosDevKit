@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "platform": "mcd",
+  "architecture": "m68000",
+  "api_id": "synthetic.mcd.return",
+  "entry_point": "symbol:synthetic_m68k_api",
+  "register_widths": {
+    "D0": 32,
+    "D1": 32,
+    "D2": 32,
+    "D3": 32,
+    "D4": 32,
+    "D5": 32,
+    "D6": 32,
+    "D7": 32,
+    "A0": 32,
+    "A1": 32,
+    "A2": 32,
+    "A3": 32,
+    "A4": 32,
+    "A5": 32,
+    "A6": 32,
+    "A7": 32,
+    "PC": 32,
+    "SR": 16
+  },
+  "cpu_flags": [
+    "I",
+    "Z"
+  ],
+  "registers": [
+    {
+      "logical": "argument0",
+      "physical": "D0",
+      "direction": "input",
+      "width_bits": 32
+    }
+  ],
+  "flags": {
+    "preserved": [
+      "I"
+    ],
+    "clobbered": [
+      "Z"
+    ]
+  },
+  "stack": {
+    "entry": "synthetic A7",
+    "exit": "synthetic restored A7",
+    "return_address": "synthetic 32-bit PC on stack"
+  },
+  "return_state": {
+    "mechanism": "synthetic RTS",
+    "pc_source": "synthetic stack return"
+  }
+}
