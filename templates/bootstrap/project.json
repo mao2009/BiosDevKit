@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "platform": "generic",
+  "host_packages": [],
+  "tool_pins": {
+    "rust": "1.85"
+  },
+  "commands": {
+    "setup": "make setup",
+    "build": "make build",
+    "test": "make test",
+    "check": "make check"
+  }
+}

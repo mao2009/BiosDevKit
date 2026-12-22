@@ -1,5 +1,6 @@
 pub mod artifact_paths;
 pub mod artifacts;
+pub mod bootstrap;
 pub mod contract_import;
 pub mod contracts;
 pub mod evidence;
