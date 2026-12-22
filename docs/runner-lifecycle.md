@@ -70,8 +70,9 @@ Rules for any future runner/adapter implementation:
 - Use a monotonic deadline; a non-cooperating child cannot extend it.
 - Teardown is bounded by the deadline.
 - Distinguish deadline abort from cleanup/reap failure in recorded results.
-- Never convert a timeout into PASS or FAIL evidence; propagate as a typed
-  abort/blocked state per the evidence schema.
+- Never convert a timeout into PASS or FAIL evidence; propagate it as
+  BLOCKED or NOT_RUN with an explicit timeout reason (per the evidence
+  schema/import model).
 
 ## Descriptor inheritance boundary
 
@@ -125,6 +126,12 @@ addressable only while it exists, but a fully empty group ID can eventually be
 reused. Closing that residual race requires an identity-proven handle (pidfd
 on Linux, process handle on Windows) or keeping the leader unreaped until the
 group has been stopped.
+
+The second snippet illustrates only terminal ESRCH/no-retry handling; it is
+not a complete cleanup sequence. A complete sequence still needs leader-PID
+reservation while stopping the group, reap, group-absence confirmation,
+bounded TERM to KILL escalation, and an overall deadline (see the contract
+above).
 
 Rust note: `Child` is not automatically safe here. `Child::wait(&mut self)`
 borrows rather than consumes the handle, so a later `Child::kill` remains
