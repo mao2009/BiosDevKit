@@ -37,9 +37,47 @@ pub enum IdentityTrust {
 /// (same length); a mismatched length is an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordTrust<'a> {
-    pub test_id: &'a str,
-    pub trust_level: TrustLevel,
-    pub identity_trust: IdentityTrust,
+    test_id: &'a str,
+    trust_level: TrustLevel,
+    identity_trust: IdentityTrust,
+}
+
+impl<'a> RecordTrust<'a> {
+    /// Build trust metadata. A self-declared identity can never be
+    /// `Authenticated` above the recorded trust level.
+    pub fn new(
+        test_id: &'a str,
+        trust_level: TrustLevel,
+        identity_trust: IdentityTrust,
+    ) -> Result<Self, String> {
+        if test_id.trim().is_empty() {
+            return Err("empty trust test id".into());
+        }
+        if identity_trust == IdentityTrust::Authenticated
+            && trust_level != TrustLevel::AuthenticatedProducer
+        {
+            return Err(format!(
+                "test {test_id}: identity trust exceeds trust level"
+            ));
+        }
+        Ok(Self {
+            test_id,
+            trust_level,
+            identity_trust,
+        })
+    }
+
+    pub fn test_id(&self) -> &'a str {
+        self.test_id
+    }
+
+    pub fn trust_level(&self) -> TrustLevel {
+        self.trust_level
+    }
+
+    pub fn identity_trust(&self) -> IdentityTrust {
+        self.identity_trust
+    }
 }
 
 #[derive(Debug)]
@@ -84,6 +122,23 @@ fn aggregate_impl(
         if trust.len() != records.len() {
             return Err("trust metadata length mismatch".into());
         }
+        let mut ids = std::collections::HashSet::new();
+        for t in trust {
+            if !ids.insert(t.test_id) {
+                return Err(format!("duplicate trust test id: {}", t.test_id));
+            }
+        }
+    }
+    if let Some(required) = required {
+        let mut ids = std::collections::HashSet::new();
+        for id in required {
+            if id.trim().is_empty() {
+                return Err("empty required result id".into());
+            }
+            if !ids.insert(*id) {
+                return Err(format!("duplicate required result: {id}"));
+            }
+        }
     }
 
     for (index, record) in records.iter().enumerate() {
@@ -119,7 +174,8 @@ fn aggregate_impl(
         for (index, record) in records.iter().enumerate() {
             if record.status != Status::Pass {
                 return Err(format!(
-                    "record[{index}]: non-PASS outcome in required mode"
+                    "record[{index}]: non-PASS outcome in required mode: {:?}",
+                    record.status
                 ));
             }
         }
@@ -149,11 +205,7 @@ mod tests {
     }
 
     fn trust(id: &'static str, level: TrustLevel, identity: IdentityTrust) -> RecordTrust<'static> {
-        RecordTrust {
-            test_id: id,
-            trust_level: level,
-            identity_trust: identity,
-        }
+        RecordTrust::new(id, level, identity).unwrap()
     }
 
     #[test]
@@ -216,19 +268,29 @@ mod tests {
                 TrustLevel::FormatOnly,
                 IdentityTrust::DeclaredNotAttested,
             );
-            assert!(aggregate_required(&[bad], &["t1"], &[bt]).is_err());
+            let err = aggregate_required(&[bad], &["t1"], &[bt]).unwrap_err();
+            assert!(err.contains("non-PASS outcome in required mode"), "{err}");
         }
         assert!(aggregate_required(&[r], &["t1"], &[t]).is_ok());
     }
     #[test]
     fn hash_only_cannot_claim_authenticated() {
-        let r = rec(Status::Pass, None);
-        let bad = trust(
+        let err = RecordTrust::new(
             "t1",
             TrustLevel::ArtifactHashResolved,
             IdentityTrust::Authenticated,
-        );
-        assert!(aggregate_required(&[r], &["t1"], &[bad]).is_err());
+        )
+        .unwrap_err();
+        assert!(err.contains("identity trust exceeds"), "{err}");
+        // The aggregation path keeps the same defensive check.
+        let r = rec(Status::Pass, None);
+        let bad = RecordTrust {
+            test_id: "t1",
+            trust_level: TrustLevel::ArtifactHashResolved,
+            identity_trust: IdentityTrust::Authenticated,
+        };
+        let err = aggregate_required(&[r], &["t1"], &[bad]).unwrap_err();
+        assert!(err.contains("identity trust exceeds"), "{err}");
     }
     #[test]
     fn missing_required_result() {
@@ -272,8 +334,40 @@ mod tests {
     #[test]
     fn self_declared_never_authenticated() {
         // IdentityTrust::Authenticated cannot be paired with a non-auth trust level.
+        assert!(
+            RecordTrust::new("t1", TrustLevel::FormatOnly, IdentityTrust::Authenticated).is_err()
+        );
+        assert!(RecordTrust::new(
+            "",
+            TrustLevel::FormatOnly,
+            IdentityTrust::DeclaredNotAttested
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn duplicate_and_empty_required_ids_are_rejected() {
         let r = rec(Status::Pass, None);
-        let t = trust("t1", TrustLevel::FormatOnly, IdentityTrust::Authenticated);
-        assert!(aggregate_required(&[r], &["t1"], &[t]).is_err());
+        let t = trust(
+            "t1",
+            TrustLevel::FormatOnly,
+            IdentityTrust::DeclaredNotAttested,
+        );
+        let err = aggregate_required(&[rec(Status::Pass, None)], &["t1", "t1"], &[t]).unwrap_err();
+        assert!(err.contains("duplicate required result"), "{err}");
+        let err = aggregate_required(&[r], &[""], &[t]).unwrap_err();
+        assert!(err.contains("empty required result"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_trust_ids_are_rejected() {
+        let records = [rec(Status::Pass, None), rec(Status::Pass, None)];
+        let t = trust(
+            "t1",
+            TrustLevel::FormatOnly,
+            IdentityTrust::DeclaredNotAttested,
+        );
+        let err = aggregate_required(&records, &["t1"], &[t, t]).unwrap_err();
+        assert!(err.contains("duplicate trust test id"), "{err}");
     }
 }
