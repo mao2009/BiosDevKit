@@ -1,0 +1,9 @@
+{
+  "schema_version": 3,
+  "test_id": "synthetic.not-run",
+  "platform": "synthetic-target",
+  "result": "NOT_RUN",
+  "reason": "DISABLED",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "observations": []
+}
