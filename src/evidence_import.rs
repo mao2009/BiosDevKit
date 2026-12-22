@@ -236,18 +236,33 @@ pub fn import<A: EvidenceAdapter>(
     Ok(output)
 }
 
-/// Build a Test Evidence v3 JSON record from an `ImportedRecord::NotRun`.
-/// The result is always `NOT_RUN`; it is never `PASS`, `SKIP`, or `BLOCKED`.
-pub fn not_run_to_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
-    json!({
+/// Build a Test Evidence v3 JSON record carrying a `NOT_RUN` result.
+/// `source_revision` must be a real 40-character lowercase hex revision; no
+/// placeholder is fabricated. The result is always `NOT_RUN`.
+pub fn not_run_to_v3(
+    test_id: &str,
+    platform: &str,
+    reason_code: &str,
+    source_revision: &str,
+) -> Result<Value, String> {
+    if test_id.trim().is_empty() || platform.trim().is_empty() {
+        return Err("empty test_id or platform".into());
+    }
+    if reason_code.trim().is_empty() {
+        return Err("empty NOT_RUN reason".into());
+    }
+    if !revision(source_revision) {
+        return Err("invalid source_revision".into());
+    }
+    Ok(json!({
         "schema_version": 3,
         "test_id": test_id,
         "platform": platform,
         "result": "NOT_RUN",
         "reason": reason_code,
-        "source_revision": "not-run",
+        "source_revision": source_revision,
         "observations": []
-    })
+    }))
 }
 
 /// Parse a Test Evidence v3 JSON record into `ImportedRecord::NotRun`.
@@ -286,52 +301,6 @@ pub fn not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
         platform: platform.to_string(),
         reason_code: reason.to_string(),
     })
-}
-
-/// Variant accepting an `ImportedRecord`.
-pub fn imported_record_not_run_to_v3(record: &ImportedRecord) -> Result<Value, String> {
-    match record {
-        ImportedRecord::NotRun {
-            test_id,
-            platform,
-            reason_code,
-        } => Ok(not_run_to_v3(test_id, platform, reason_code)),
-        _ => Err("not a NotRun record".into()),
-    }
-}
-
-/// Variant alias returning imported record.
-pub fn imported_record_not_run_from_v3(value: &Value) -> Result<ImportedRecord, String> {
-    not_run_from_v3(value)
-}
-
-// Aliases for discoverability.
-pub fn serialize_not_run_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
-    not_run_to_v3(test_id, platform, reason_code)
-}
-pub fn deserialize_not_run_v3(value: &Value) -> Result<ImportedRecord, String> {
-    not_run_from_v3(value)
-}
-pub fn build_not_run_v3(test_id: &str, platform: &str, reason_code: &str) -> Value {
-    not_run_to_v3(test_id, platform, reason_code)
-}
-pub fn parse_not_run_v3(value: &Value) -> Result<ImportedRecord, String> {
-    not_run_from_v3(value)
-}
-pub fn to_v3_not_run(test_id: &str, platform: &str, reason_code: &str) -> Value {
-    not_run_to_v3(test_id, platform, reason_code)
-}
-pub fn from_v3_not_run(value: &Value) -> Result<ImportedRecord, String> {
-    not_run_from_v3(value)
-}
-
-impl ImportedRecord {
-    pub fn to_v3_json(&self) -> Result<Value, String> {
-        imported_record_not_run_to_v3(self)
-    }
-    pub fn from_v3_json(value: &Value) -> Result<Self, String> {
-        not_run_from_v3(value)
-    }
 }
 
 #[cfg(test)]
@@ -542,12 +511,13 @@ mod tests {
 
     #[test]
     fn not_run_v3_round_trip() {
-        let record = ImportedRecord::NotRun {
-            test_id: "public.single".into(),
-            platform: "synthetic-target".into(),
-            reason_code: "DISABLED".into(),
-        };
-        let value = imported_record_not_run_to_v3(&record).unwrap();
+        let value = not_run_to_v3(
+            "public.single",
+            "synthetic-target",
+            "DISABLED",
+            &"a".repeat(40),
+        )
+        .unwrap();
         assert_eq!(value["result"], "NOT_RUN");
         assert_ne!(value["result"], "PASS");
         assert_ne!(value["result"], "SKIP");
