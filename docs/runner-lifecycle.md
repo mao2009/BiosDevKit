@@ -59,20 +59,28 @@ Rules for any future runner/adapter implementation:
 - `ESRCH`/`ECHILD`/lost identity are terminal: never retry against a numeric
   PID; record and stop.
 - Stop the process group while the leader PID is still reserved, then reap the
-  leader, then confirm group absence.
+  leader; a post-reap group-absence check is observational only (the ID may be
+  reused).
 - Bounded escalation: `TERM`, then `KILL` after a grace period, under one
   overall deadline.
 - Record a typed abort reason (timeout vs. cleanup failure vs. reap failure).
-- Never signal a PID whose ownership token no longer matches.
+- Never signal a PID or PGID whose ownership token no longer matches.
 
 ## Timeout boundary
 
 - Use a monotonic deadline; a non-cooperating child cannot extend it.
 - Teardown is bounded by the deadline.
 - Distinguish deadline abort from cleanup/reap failure in recorded results.
-- Never convert a timeout into PASS or FAIL evidence; propagate it as
-  BLOCKED or NOT_RUN with an explicit timeout reason (per the evidence
-  schema/import model).
+- PASS only when acceptance criteria were actually met.
+- FAIL when the test executed and violated its contract, including exceeding a
+  contractual time limit.
+- BLOCKED when environment/preconditions prevent a valid verdict.
+- NOT_RUN when the target test did not execute at all.
+- Classify from the test contract and execution state, never from the word
+  "timeout" alone.
+- Distinguish a harness/parent deadline abort from the test's own measured
+  deadline.
+- Detailed evidence semantics belong to #39/#40; keep this short.
 
 ## Descriptor inheritance boundary
 
@@ -103,12 +111,36 @@ warranted tests are:
 Illustrative Python `unittest` shape (not executed here). The unsafe part is
 retaining a bare numeric PID and killing it after the group was proven gone:
 
-```python
-# Unsafe: runs even after assertRaises(ProcessLookupError) proved it gone.
+```text
+# NON-RUNNABLE PSEUDOCODE (illustration only; not executable).
+# Unsafe pattern (do not copy): runs even after the survivor PID is proven gone.
 finally:
     if survivor is not None:
-        os.kill(survivor, signal.SIGKILL)   # PID may already be reused
+        kill(survivor)   # bare numeric PID; may already be reused
+```
 
+Process identity and process-group identity are distinct: a PID identifies one
+process, while a PGID identifies a group whose membership changes as processes
+exit. A pidfd or Windows process handle pins a single process, not a group, so
+storing a numeric PGID alongside such a handle does not prove group ownership.
+
+No signal may be sent to a PID or PGID without proven ownership of that
+identity. `ESRCH`/`ECHILD`/lost identity are terminal: never retry against a
+numeric PID or PGID; record and stop.
+
+On POSIX, while the leader is unreaped its PID/PGID remains reserved (the
+zombie is still a group member), so stopping the group before reaping the
+leader addresses the original group. After reap, a group-absence check is
+observational and can race with ID reuse, so never signal afterwards. Windows
+has no POSIX process-group identity: a Job Object handle with members assigned
+can own a job, while a process handle owns only a process. No OS-specific
+mechanism is a generic safety guarantee.
+
+```text
+# NON-RUNNABLE PSEUDOCODE (illustration only; not executable).
+# Preconditions: the leader is still unreaped (POSIX PID/PGID reservation)
+# or a group-level OS handle owns the group (e.g. a Windows Job Object); a
+# bare numeric PID/PGID is never an ownership token.
 # Safer shape: one owner takes the handle, signals the group only while it
 # still exists, and treats ESRCH as terminal.
 def _cleanup_on_failure(self):
@@ -116,22 +148,23 @@ def _cleanup_on_failure(self):
     if handle is None:
         return
     try:
-        os.killpg(handle.pgid, signal.SIGKILL)
+        signal_group(handle, KILL)            # only while group exists
     except ProcessLookupError:
-        pass                                  # terminal; never retry by PID
+        pass                                  # terminal; never retry by PID/PGID
 ```
 
-`killpg` reduces but does not eliminate the reuse race: the group is still
-addressable only while it exists, but a fully empty group ID can eventually be
-reused. Closing that residual race requires an identity-proven handle (pidfd
-on Linux, process handle on Windows) or keeping the leader unreaped until the
-group has been stopped.
-
-The second snippet illustrates only terminal ESRCH/no-retry handling; it is
-not a complete cleanup sequence. A complete sequence still needs leader-PID
+The snippet illustrates only terminal ESRCH/no-retry handling; it is not a
+complete cleanup sequence. A complete sequence still needs leader-PID
 reservation while stopping the group, reap, group-absence confirmation,
 bounded TERM to KILL escalation, and an overall deadline (see the contract
 above).
+
+`killpg` reduces but does not eliminate the reuse race: the group is still
+addressable only while it exists, but a fully empty group ID can eventually be
+reused. A pidfd or process handle pins only one process, not the group, so it
+does not close this race by itself. On POSIX the reliable window is the
+unreaped-leader reservation described above; on Windows a Job Object handle
+can own the job. After the leader is reaped, do not signal by PID or PGID.
 
 Rust note: `Child` is not automatically safe here. `Child::wait(&mut self)`
 borrows rather than consumes the handle, so a later `Child::kill` remains
