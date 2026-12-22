@@ -3,8 +3,10 @@ on:
   pull_request:
     paths:
       - 'schemas/abi-adapter-v1.schema.json'
+      - 'schemas/abi-adapter-v2.schema.json'
       - 'examples/abi-adapter-pce.synthetic.json'
       - 'examples/abi-adapter-mcd.synthetic.json'
+      - 'examples/abi-adapter-arm60.synthetic.json'
       - 'tests/abi-adapter-schema.py'
       - 'tools/abi_semantics.py'
       - 'docs/abi-adapters.md'
@@ -13,8 +15,10 @@ on:
     branches: [main]
     paths:
       - 'schemas/abi-adapter-v1.schema.json'
+      - 'schemas/abi-adapter-v2.schema.json'
       - 'examples/abi-adapter-pce.synthetic.json'
       - 'examples/abi-adapter-mcd.synthetic.json'
+      - 'examples/abi-adapter-arm60.synthetic.json'
       - 'tests/abi-adapter-schema.py'
       - 'tools/abi_semantics.py'
       - 'docs/abi-adapters.md'
