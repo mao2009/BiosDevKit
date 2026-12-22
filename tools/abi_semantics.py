@@ -1,110 +1,63 @@
 """Conservative synthetic ABI consistency checks; not evidence of runtime ABI behavior."""
 
-REGISTER_VOCAB_FIELDS = (
-    "register_widths",
-    "cpu_registers",
-    "register_file",
-    "cpu_register_widths",
-    "register_vocabulary",
-    "registers_vocabulary",
-)
-
-FLAG_VOCAB_FIELDS = (
-    "cpu_flags",
-    "flags_vocabulary",
-)
+REGISTER_WIDTHS_FIELD = "register_widths"
+CPU_FLAGS_FIELD = "cpu_flags"
 
 
-def _width_from_item(item):
-    if not isinstance(item, dict):
-        return None
-    width = item.get("width_bits")
-    if isinstance(width, bool) or not isinstance(width, int):
-        return None
-    if width < 1:
-        return None
-    name = item.get("name")
-    if not isinstance(name, str) or not name:
-        name = item.get("register")
-    if not isinstance(name, str) or not name:
-        name = item.get("physical")
-    if not isinstance(name, str) or not name:
-        return None
-    return name, width
+def _is_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
 def _extract_register_widths(doc):
-    """Return dict of declared register name -> width, or None if no vocabulary."""
-    candidates = []
-    for field in REGISTER_VOCAB_FIELDS:
-        value = doc.get(field)
-        if value is not None:
-            candidates.append(value)
-    for container in ("cpu", "vocabulary"):
-        obj = doc.get(container)
-        if isinstance(obj, dict):
-            for field in ("registers", "register_widths", "register_file"):
-                value = obj.get(field)
-                if value is not None:
-                    candidates.append(value)
-    for value in candidates:
-        result = {}
-        ok = False
-        if isinstance(value, dict):
-            # mapping form: name -> width
-            mapping_ok = True
-            for k, v in value.items():
-                if not isinstance(k, str) or not k:
-                    mapping_ok = False
-                    break
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                    mapping_ok = False
-                    break
-            if mapping_ok and value:
-                return {k: v for k, v in value.items()}
-            # nested container with a "registers" list
-            nested = value.get("registers") if isinstance(value.get("registers"), (list, dict)) else None
-            if nested is not None:
-                candidates.append(nested)
-                continue
-            # array of objects inside dict under any key
-            for v in value.values():
-                if isinstance(v, list):
-                    candidates.append(v)
+    """Return (widths_dict_or_None, errors_list) for canonical field."""
+    value = doc.get(REGISTER_WIDTHS_FIELD)
+    if value is None:
+        return None, [f"missing {REGISTER_WIDTHS_FIELD}"]
+    if not isinstance(value, dict):
+        return None, [f"{REGISTER_WIDTHS_FIELD} must be object"]
+    if not value:
+        return None, [f"{REGISTER_WIDTHS_FIELD} must not be empty"]
+    widths = {}
+    errors = []
+    for key, val in value.items():
+        if not isinstance(key, str) or not key:
+            errors.append(f"invalid register name in {REGISTER_WIDTHS_FIELD}")
             continue
-        if isinstance(value, list):
-            parsed = {}
-            all_ok = True
-            if not value:
-                continue
-            for item in value:
-                got = _width_from_item(item)
-                if got is None:
-                    all_ok = False
-                    break
-                name, width = got
-                parsed[name] = width
-            if all_ok and parsed:
-                return parsed
-    return None
+        if not _is_positive_int(val):
+            errors.append(f"invalid width for {key}: expected positive integer")
+            continue
+        if key in widths:
+            errors.append(f"duplicate register name: {key}")
+            continue
+        widths[key] = val
+    if errors:
+        return None, errors
+    return widths, []
 
 
-def _extract_flags(doc):
-    candidates = []
-    for field in FLAG_VOCAB_FIELDS:
-        value = doc.get(field)
-        if value is not None:
-            candidates.append(value)
-    for container in ("cpu", "vocabulary"):
-        obj = doc.get(container)
-        if isinstance(obj, dict):
-            value = obj.get("flags")
-            if value is not None:
-                candidates.append(value)
-    for value in candidates:
-        if isinstance(value, list) and all(isinstance(v, str) and v for v in value):
-            return set(value)
-    return None
+def _extract_cpu_flags(doc):
+    value = doc.get(CPU_FLAGS_FIELD)
+    if value is None:
+        return None, [f"missing {CPU_FLAGS_FIELD}"]
+    if not isinstance(value, list):
+        return None, [f"{CPU_FLAGS_FIELD} must be array"]
+    flags = []
+    errors = []
+    seen = set()
+    if not value:
+        errors.append(f"{CPU_FLAGS_FIELD} must not be empty")
+    for item in value:
+        if not isinstance(item, str) or not item:
+            errors.append(f"invalid flag in {CPU_FLAGS_FIELD}")
+            continue
+        if item in seen:
+            errors.append(f"duplicate flag: {item}")
+            continue
+        seen.add(item)
+        flags.append(item)
+    if errors:
+        return None, errors
+    return set(flags), []
 
 
 def validate_semantics(doc):
@@ -114,69 +67,69 @@ def validate_semantics(doc):
         return ["adapter must be object"]
     architecture = doc.get("architecture")
     platform = doc.get("platform")
-    if not isinstance(architecture, str):
-        return ["architecture must be string"]
-    if not isinstance(platform, str):
-        return ["platform must be string"]
-    widths = _extract_register_widths(doc)
-    flags_vocab = _extract_flags(doc)
+    if not isinstance(architecture, str) or not architecture:
+        errors.append("architecture must be string")
+    if not isinstance(platform, str) or not platform:
+        errors.append("platform must be string")
+
+    widths, width_errors = _extract_register_widths(doc)
+    errors.extend(width_errors)
+    flags_vocab, flag_errors = _extract_cpu_flags(doc)
+    errors.extend(flag_errors)
 
     seen = set()
     registers = doc.get("registers", [])
     if not isinstance(registers, list):
-        return errors + ["registers must be array"]
+        errors.append("registers must be array")
+        registers = []
+    by_physical = {}
     for reg in registers:
         if not isinstance(reg, dict):
             errors.append("register must be object")
             continue
         logical = reg.get("logical")
-        if not isinstance(logical, str):
+        if not isinstance(logical, str) or not logical:
             errors.append("logical register must be string")
-            continue
-        if logical in seen:
-            errors.append(f"duplicate logical register: {logical}")
-        seen.add(logical)
+        else:
+            if logical in seen:
+                errors.append(f"duplicate logical register: {logical}")
+            seen.add(logical)
         physical = reg.get("physical")
-        if not isinstance(physical, str):
+        if not isinstance(physical, str) or not physical:
             errors.append("physical register must be string")
             continue
         width_bits = reg.get("width_bits")
+        if not _is_positive_int(width_bits):
+            errors.append(f"invalid width for {physical}: expected positive integer")
+            continue
         if widths is not None:
             expected = widths.get(physical)
             if expected is None:
                 errors.append(f"unknown CPU register: {physical}")
-            elif isinstance(width_bits, bool) or not isinstance(width_bits, int):
-                errors.append(f"invalid width for {physical}: expected {expected}")
             elif width_bits != expected:
                 errors.append(f"invalid width for {physical}: expected {expected}")
-        if isinstance(width_bits, bool) or not isinstance(width_bits, int) or width_bits < 1:
-            errors.append(f"invalid width for {physical}: expected positive integer")
-    # declared-width consistency across repeated physical registers in mapping
-    by_physical = {}
-    for reg in registers:
-        if not isinstance(reg, dict):
-            continue
-        physical = reg.get("physical")
-        width_bits = reg.get("width_bits")
-        if not isinstance(physical, str):
-            continue
-        if isinstance(width_bits, bool) or not isinstance(width_bits, int):
-            continue
         if physical in by_physical and by_physical[physical] != width_bits:
             errors.append(f"inconsistent declared width for {physical}")
         by_physical[physical] = width_bits
 
     flags = doc.get("flags", {})
     if not isinstance(flags, dict):
-        return errors + ["flags must be object"]
+        errors.append("flags must be object")
+        flags = {}
     sets = {}
     for key in ("preserved", "clobbered"):
         values = flags.get(key, [])
-        if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
             errors.append(f"flags.{key} must be array of strings")
             sets[key] = set()
         else:
             sets[key] = set(values)
+    # uniqueness within each set is inherent (set), but duplicate in source? check raw list uniqueness
+    for key in ("preserved", "clobbered"):
+        values = flags.get(key, [])
+        if isinstance(values, list):
+            if len(values) != len(set(values)):
+                errors.append(f"duplicate flag in flags.{key}")
     both = sets.get("preserved", set()) & sets.get("clobbered", set())
     if both:
         errors.append(f"flags both preserved and clobbered: {sorted(both)}")

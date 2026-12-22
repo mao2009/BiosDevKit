@@ -12,7 +12,7 @@ schema = json.loads((ROOT / "schemas/abi-adapter-v2.schema.json").read_text())
 Draft202012Validator.check_schema(schema)
 v = Draft202012Validator(schema)
 for platform in ("pce", "mcd", "arm60"):
-    original = json.loads((ROOT / f"examples/abi-adapter-{platform}.synthetic.json").read_text())
+    original = json.loads((ROOT / f"examples/abi-adapter-v2-{platform}.synthetic.json").read_text())
     v.validate(original)
     assert not validate_semantics(original), platform
     cases = [

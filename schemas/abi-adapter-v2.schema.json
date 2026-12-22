@@ -10,6 +10,8 @@
     "architecture",
     "api_id",
     "entry_point",
+    "register_widths",
+    "cpu_flags",
     "registers",
     "flags",
     "stack",
@@ -36,58 +38,21 @@
       "minLength": 1
     },
     "register_widths": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "cpu_registers": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "register_file": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "cpu_register_widths": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "register_vocabulary": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "registers_vocabulary": {
-      "$ref": "#/$defs/registerVocabulary"
-    },
-    "cpu": {
       "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "registers": {
-          "$ref": "#/$defs/registerVocabulary"
-        },
-        "register_widths": {
-          "$ref": "#/$defs/registerVocabulary"
-        },
-        "flags": {
-          "$ref": "#/$defs/flagVocabulary"
-        }
-      }
-    },
-    "vocabulary": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "registers": {
-          "$ref": "#/$defs/registerVocabulary"
-        },
-        "register_widths": {
-          "$ref": "#/$defs/registerVocabulary"
-        },
-        "flags": {
-          "$ref": "#/$defs/flagVocabulary"
-        }
-      }
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "minProperties": 1
     },
     "cpu_flags": {
-      "$ref": "#/$defs/flagVocabulary"
-    },
-    "flags_vocabulary": {
-      "$ref": "#/$defs/flagVocabulary"
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
     },
     "registers": {
       "type": "array",
@@ -190,75 +155,6 @@
           "minLength": 1
         }
       }
-    }
-  },
-  "anyOf": [
-    { "required": ["register_widths"] },
-    { "required": ["cpu_registers"] },
-    { "required": ["register_file"] },
-    { "required": ["cpu_register_widths"] },
-    { "required": ["register_vocabulary"] },
-    { "required": ["registers_vocabulary"] },
-    { "required": ["cpu"] },
-    { "required": ["vocabulary"] }
-  ],
-  "$defs": {
-    "registerVocabulary": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "minimum": 1
-          }
-        },
-        {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "width_bits"
-            ],
-            "properties": {
-              "name": {
-                "type": "string",
-                "minLength": 1
-              },
-              "register": {
-                "type": "string",
-                "minLength": 1
-              },
-              "physical": {
-                "type": "string",
-                "minLength": 1
-              },
-              "width_bits": {
-                "type": "integer",
-                "minimum": 1
-              }
-            },
-            "oneOf": [
-              { "required": ["name"] },
-              { "required": ["register"] },
-              { "required": ["physical"] }
-            ]
-          }
-        }
-      ]
-    },
-    "flagVocabulary": {
-      "oneOf": [
-        {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        }
-      ]
     }
   }
 }
