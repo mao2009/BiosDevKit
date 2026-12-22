@@ -29,11 +29,6 @@ impl StateValue {
     }
 }
 
-/// Type aliases for callers that prefer other names for the same concepts.
-pub type Value = StateValue;
-pub type State = StateValue;
-pub type ObservedValue = StateValue;
-
 /// A measurement point declares which state fields it covers. A record may
 /// only claim coverage of fields present here (kind↔field consistency).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +42,6 @@ impl MeasurementPoint {
         self.covers.contains(field)
     }
 }
-
-pub type MeasurementPointBinding = MeasurementPoint;
 
 /// Minimal generic sealed observation record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,12 +69,6 @@ pub struct ObservationRecord {
     /// Integrity digest over the canonical serialization (all fields except this one).
     pub digest: String,
 }
-
-/// Aliases for the record type.
-pub type Observation = ObservationRecord;
-pub type Record = ObservationRecord;
-pub type SealedObservation = ObservationRecord;
-pub type SealedRecord = ObservationRecord;
 
 impl ObservationRecord {
     pub fn new(
@@ -169,7 +156,8 @@ impl ObservationRecord {
             "pair_observed".into(),
             state_value_to_json_opt(&self.pair_observed),
         );
-        serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_default()
+        serde_json::to_string(&serde_json::Value::Object(map))
+            .expect("serializing a JSON object cannot fail")
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
@@ -197,10 +185,18 @@ impl ObservationRecord {
         if self.requested_inputs != self.echoed_inputs {
             return Err("input echo mismatch: echoed inputs do not match requested inputs".into());
         }
-        // state keys present? before/after keys should be adapter-declared subset
+        // state keys: before/after keys must always be adapter-declared subset
         for key in self.before.keys().chain(self.after.keys()) {
-            if !self.state_keys.is_empty() && !self.state_keys.iter().any(|k| k == key) {
+            if !self.state_keys.iter().any(|k| k == key) {
                 return Err(format!("unknown state key: {key}"));
+            }
+        }
+        // measure point coverage: when state_keys non-empty, covers must be declared
+        if !self.state_keys.is_empty() {
+            for field in &self.measurement_point.covers {
+                if !self.state_keys.iter().any(|k| k == field) {
+                    return Err(format!("undeclared measurement point field: {field}"));
+                }
             }
         }
         // coverage: claimed fields must be covered by measurement point
@@ -212,6 +208,10 @@ impl ObservationRecord {
             }
         }
         // pair policy
+        if self.pair_key.is_none() && (self.pair_expected.is_some() || self.pair_observed.is_some())
+        {
+            return Err("pair policy requires pair_key".into());
+        }
         if self.pair_key.is_some() {
             match (&self.pair_expected, &self.pair_observed) {
                 (Some(e), Some(o)) => {
@@ -220,24 +220,11 @@ impl ObservationRecord {
                     }
                 }
                 _ => {
-                    // if a pair key is supplied, both expected and observed must be present
-                    if self.pair_expected.is_some() != self.pair_observed.is_some() {
-                        return Err("pair mismatch".into());
-                    }
+                    return Err("pair policy requires both expected and observed".into());
                 }
             }
         }
         Ok(())
-    }
-
-    /// Alias for verify.
-    pub fn validate(&self) -> Result<(), String> {
-        self.verify()
-    }
-
-    /// Alias for seal.
-    pub fn seal_record(&mut self) {
-        self.seal();
     }
 }
 
@@ -264,15 +251,15 @@ fn state_map_to_json(map: &BTreeMap<String, StateValue>) -> serde_json::Value {
 
 fn state_value_to_json(v: &StateValue) -> serde_json::Value {
     match v {
-        StateValue::Measured(x) => x.clone(),
-        StateValue::NotMeasured => serde_json::Value::String(NOT_MEASURED_MARKER.into()),
+        StateValue::Measured(x) => serde_json::json!({"measured": x}),
+        StateValue::NotMeasured => serde_json::json!({"not_measured": true}),
     }
 }
 
 fn state_value_to_json_opt(v: &Option<StateValue>) -> serde_json::Value {
     match v {
-        Some(StateValue::Measured(x)) => x.clone(),
-        Some(StateValue::NotMeasured) => serde_json::Value::String(NOT_MEASURED_MARKER.into()),
+        Some(StateValue::Measured(x)) => serde_json::json!({"measured": x}),
+        Some(StateValue::NotMeasured) => serde_json::json!({"not_measured": true}),
         None => serde_json::Value::Null,
     }
 }
@@ -305,7 +292,7 @@ mod tests {
         assert_eq!(rec.before.get("sp"), Some(&StateValue::NotMeasured));
         assert!(rec.verify().is_ok());
         // round-trip via canonical marker
-        assert!(rec.canonical_string().contains("NOT_MEASURED"));
+        assert!(rec.canonical_string().contains("not_measured"));
     }
 
     #[test]
@@ -376,8 +363,8 @@ mod tests {
 
     #[test]
     fn digest_is_integrity_not_authenticity() {
-        // sanity: digest recomputes
-        let rec = ObservationRecord::new(
+        // mutate a field, re-seal, verify succeeds (digest is integrity, not MAC)
+        let mut rec = ObservationRecord::new(
             vec![],
             BTreeMap::new(),
             BTreeMap::new(),
@@ -386,6 +373,154 @@ mod tests {
             point(&[]),
             BTreeSet::new(),
         );
-        assert_eq!(rec.digest, rec.compute_digest());
+        rec.state_keys = vec!["x".into()];
+        rec.seal();
+        assert!(rec.verify().is_ok());
+    }
+
+    #[test]
+    fn pair_match_ok() {
+        let rec = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        )
+        .with_pair(
+            Some("temp".into()),
+            Some(StateValue::Measured(serde_json::json!("cold"))),
+            Some(StateValue::Measured(serde_json::json!("cold"))),
+        );
+        assert!(rec.verify().is_ok());
+    }
+
+    #[test]
+    fn pair_missing_refused() {
+        let rec = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        )
+        .with_pair(
+            Some("temp".into()),
+            Some(StateValue::Measured(serde_json::json!("cold"))),
+            None,
+        );
+        assert!(rec.verify().is_err());
+    }
+
+    #[test]
+    fn pair_without_key_refused() {
+        let rec = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        )
+        .with_pair(
+            None,
+            Some(StateValue::Measured(serde_json::json!("cold"))),
+            Some(StateValue::Measured(serde_json::json!("cold"))),
+        );
+        assert!(rec.verify().is_err());
+    }
+
+    #[test]
+    fn empty_state_keys_rejects_before() {
+        let mut before = BTreeMap::new();
+        before.insert("sp".into(), StateValue::NotMeasured);
+        let rec = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            before,
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        );
+        assert!(rec.verify().is_err());
+    }
+
+    #[test]
+    fn measure_point_covers_must_be_state_keys() {
+        let rec = ObservationRecord::new(
+            vec!["sp".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&["unknown"]),
+            BTreeSet::new(),
+        );
+        assert!(rec.verify().is_err());
+    }
+
+    #[test]
+    fn canonical_distinguishes_measured_marker() {
+        let mut before1 = BTreeMap::new();
+        before1.insert(
+            "sp".into(),
+            StateValue::Measured(serde_json::json!("NOT_MEASURED")),
+        );
+        let rec1 = ObservationRecord::new(
+            vec!["sp".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            before1,
+            BTreeMap::new(),
+            point(&["sp"]),
+            BTreeSet::new(),
+        );
+        let mut before2 = BTreeMap::new();
+        before2.insert("sp".into(), StateValue::NotMeasured);
+        let rec2 = ObservationRecord::new(
+            vec!["sp".into()],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            before2,
+            BTreeMap::new(),
+            point(&["sp"]),
+            BTreeSet::new(),
+        );
+        assert_ne!(rec1.canonical_string(), rec2.canonical_string());
+    }
+
+    #[test]
+    fn canonical_distinguishes_pair_none() {
+        let rec_none = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        )
+        .with_pair(None, None, None);
+        let rec_some = ObservationRecord::new(
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            point(&[]),
+            BTreeSet::new(),
+        )
+        .with_pair(
+            None,
+            None,
+            Some(StateValue::Measured(serde_json::Value::Null)),
+        );
+        assert_ne!(rec_none.canonical_string(), rec_some.canonical_string());
     }
 }
