@@ -25,6 +25,14 @@ for reason in (None, "", "   "):
         invalid.pop("reason", None)
     assert not validator.is_valid(invalid), (reason,)
 
+# NOT_RUN reason vocabulary, identifiers and revision form are pinned by the schema.
+for bad in (
+    dict(fixture, reason="CRASH"),
+    dict(fixture, source_revision="synthetic"),
+    dict(fixture, test_id="evil\nPASS"),
+):
+    assert not validator.is_valid(bad), bad
+
 # A PASS result remains schema-valid (reason optional).
 passing = dict(fixture, result="PASS")
 passing.pop("reason", None)
