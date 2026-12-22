@@ -153,7 +153,10 @@ pub fn adjudicate_claim(claim: &Claim) -> Result<ClaimState, RefusalReason> {
             }
             Ok(ClaimState::Blocked)
         }
-        other => Ok(other),
+        ClaimState::NotMeasured
+        | ClaimState::SourceClaim
+        | ClaimState::StaticClaim
+        | ClaimState::Hypothesis => Ok(claim.requested),
     }
 }
 
@@ -194,6 +197,22 @@ mod tests {
             }
         }
         assert_eq!(describe(ClaimState::Observed), "OBSERVED");
+    }
+
+    #[test]
+    fn neutral_states_are_returned_unchanged() {
+        for state in [
+            ClaimState::NotMeasured,
+            ClaimState::SourceClaim,
+            ClaimState::StaticClaim,
+            ClaimState::Hypothesis,
+        ] {
+            let c = Claim {
+                requested: state,
+                ..base_observed()
+            };
+            assert_eq!(adjudicate_claim(&c).unwrap(), state);
+        }
     }
 
     #[test]
