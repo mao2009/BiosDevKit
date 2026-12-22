@@ -34,7 +34,14 @@ pub enum IdentityTrust {
 /// stable.
 ///
 /// `trust` is positional-parallel to the `records` slice passed to aggregation
-/// (same length); a mismatched length is an error.
+/// (same length); a mismatched length is an error. `Record` carries no test ID,
+/// so the positional `test_id` label is a caller contract that cannot be
+/// cross-checked here.
+///
+/// These values are caller declarations. BiosDevKit performs no producer
+/// authentication, signature check, or attestation: `AuthenticatedProducer`
+/// means the caller asserts an authenticated producer, not that this crate
+/// verified one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordTrust<'a> {
     test_id: &'a str,
@@ -105,6 +112,13 @@ pub fn aggregate(records: &[Record<'_>]) -> Result<Summary, String> {
 ///
 /// `required` lists caller-supplied required result IDs. `trust` is positional-
 /// parallel to `records` (same length); a length mismatch is an error.
+///
+/// This is a result-counting gate over caller-supplied data, not an execution
+/// certificate. Every record must be `PASS` (not only the required IDs), the
+/// required IDs must be present, and the trust metadata is consistency-checked
+/// (identity trust cannot exceed the trust level). A `PASS` with
+/// `TrustLevel::FormatOnly` is accepted; callers that need a minimum trust
+/// level must enforce it themselves.
 pub fn aggregate_required(
     records: &[Record<'_>],
     required: &[&str],

@@ -21,7 +21,11 @@ Levels, from weakest to strongest:
 
 - `FormatOnly`: only format/schema shape was checked.
 - `ArtifactHashResolved`: an artifact hash was resolved, but no producer was authenticated.
-- `AuthenticatedProducer`: an authenticated producer made the claim.
+- `AuthenticatedProducer`: the caller declares an authenticated producer.
+
+These are caller declarations. BiosDevKit performs no authentication,
+signature verification or attestation; `AuthenticatedProducer` does not mean
+this tool verified a producer.
 
 Consistency rules:
 
@@ -32,13 +36,15 @@ Consistency rules:
 
 `aggregate_required(records, required, trust)` enforces:
 
-- every record must be `PASS`; any non-PASS is an error.
+- every record must be `PASS`, not only the required IDs; a non-required
+  `SKIP`/`FAIL`/`BLOCKED` is also an error (Issue #39 makes SKIP/BLOCKED errors
+  in required mode, and an optional failure must not be ignored).
 - every caller-supplied required result must be present; a missing required result is an error.
 - an empty required set is an error (not an implicit all-pass).
 - `trust` is positional-parallel to `records` (same length); a mismatched length is an error.
-- required-ID membership is read from the positional `RecordTrust::test_id`, so callers must keep that label truthful.
+- required-ID membership is read from the positional `RecordTrust::test_id`. `Record` has no test ID, so a mislabeled entry cannot be detected; callers must keep that label truthful.
 - required and trust IDs must be non-empty and unique; duplicates are an error, not a silent collapse.
 - `RecordTrust::new` rejects an authenticated identity above the recorded trust level.
-- PASS is not yet gated on a minimum trust level; only authenticated-identity consistency is enforced.
+- PASS is not gated on a minimum trust level; only authenticated-identity consistency is enforced. The mode counts results and checks label consistency; it does not certify that a test executed or that evidence is authentic. Callers needing a minimum trust level must enforce it.
 
 Default mode (`aggregate`) is unchanged.
