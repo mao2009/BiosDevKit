@@ -89,6 +89,43 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "result": {
+            "const": "NOT_RUN"
+          }
+        },
+        "required": [
+          "result"
+        ]
+      },
+      "then": {
+        "properties": {
+          "test_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "platform": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "reason": {
+            "enum": [
+              "MISMATCH",
+              "TIMEOUT",
+              "INPUT_UNAVAILABLE",
+              "DISABLED",
+              "INVALID_INPUT"
+            ]
+          },
+          "source_revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        }
+      }
     }
   ]
 }

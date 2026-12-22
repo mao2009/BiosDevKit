@@ -17,7 +17,8 @@ runner-reported PASS proves genuine BIOS compatibility.
 Test Evidence v1 and v2 cannot encode `NOT_RUN` without conflating it with
 `SKIP`. Test Evidence v3 adds `NOT_RUN` as a first-class result status with a
 required reason. The importer returns an explicit typed `NotRun` variant for
-v1/v2 inputs; v3 can serialize it unambiguously. The caller must still handle
+`SourceRecord` inputs; the v3 builder/parser (`not_run_to_v3`/`not_run_from_v3`)
+round-trips it together with the source revision. The caller must still handle
 it separately from PASS/SKIP.
 
 Only fixed reason codes are exported. The source adapter's error strings are
