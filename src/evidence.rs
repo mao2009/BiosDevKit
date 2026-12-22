@@ -31,18 +31,15 @@ pub enum IdentityTrust {
 }
 
 /// Trust metadata kept separate from `Record` so the public `Record` API stays
-/// stable. It is parallel to the record slice passed to aggregation.
+/// stable.
+///
+/// `trust` is positional-parallel to the `records` slice passed to aggregation
+/// (same length); a mismatched length is an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordTrust<'a> {
     pub test_id: &'a str,
     pub trust_level: TrustLevel,
     pub identity_trust: IdentityTrust,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Default,
-    Required,
 }
 
 #[derive(Debug)]
@@ -64,66 +61,47 @@ pub struct Summary {
 /// Callers must validate schema and map `result`/`reason` without coercing SKIP/BLOCKED to PASS.
 /// Aggregate trusted records; Test Evidence JSON parsing/validation is not implemented here.
 /// The caller must never map BLOCKED or SKIP to PASS.
+/// Aggregate records in default mode. Parsing Test Evidence JSON is out of scope.
 pub fn aggregate(records: &[Record<'_>]) -> Result<Summary, String> {
-    aggregate_with_mode(records, &[], Mode::Default, &[])
+    aggregate_impl(records, None, None)
 }
 
-pub fn aggregate_with_mode(
-    records: &[Record<'_>],
-    trust: &[RecordTrust<'_>],
-    mode: Mode,
-    required: &[&str],
-) -> Result<Summary, String> {
-    aggregate_impl(records, trust, mode, required)
-}
-
+/// Aggregate records in required mode.
+///
+/// `required` lists caller-supplied required result IDs. `trust` is positional-
+/// parallel to `records` (same length); a length mismatch is an error.
 pub fn aggregate_required(
     records: &[Record<'_>],
-    trust: &[RecordTrust<'_>],
     required: &[&str],
-) -> Result<Summary, String> {
-    aggregate_impl(records, trust, Mode::Required, required)
-}
-
-/// Default-mode aggregation that also validates parallel trust metadata.
-pub fn aggregate_with_trust(
-    records: &[Record<'_>],
     trust: &[RecordTrust<'_>],
 ) -> Result<Summary, String> {
-    aggregate_impl(records, trust, Mode::Default, &[])
-}
-
-/// Alias-style helper for trust metadata in required mode.
-pub fn aggregate_with_trust_mode(
-    records: &[Record<'_>],
-    trust: &[RecordTrust<'_>],
-    mode: Mode,
-    required: &[&str],
-) -> Result<Summary, String> {
-    aggregate_impl(records, trust, mode, required)
+    aggregate_impl(records, Some(trust), Some(required))
 }
 
 fn aggregate_impl(
     records: &[Record<'_>],
-    trust: &[RecordTrust<'_>],
-    mode: Mode,
-    required: &[&str],
+    trust: Option<&[RecordTrust<'_>]>,
+    required: Option<&[&str]>,
 ) -> Result<Summary, String> {
-    if !trust.is_empty() && trust.len() != records.len() {
-        return Err("trust metadata length mismatch".into());
+    if let Some(trust) = trust {
+        if trust.len() != records.len() {
+            return Err("trust metadata length mismatch".into());
+        }
     }
 
     for (index, record) in records.iter().enumerate() {
         if record.status != Status::Pass && record.reason.is_none_or(|s| s.trim().is_empty()) {
             return Err(format!("record[{index}]: missing reason"));
         }
-        if let Some(t) = trust.get(index) {
-            if t.identity_trust == IdentityTrust::Authenticated
-                && t.trust_level != TrustLevel::AuthenticatedProducer
-            {
-                return Err(format!(
-                    "record[{index}]: identity trust exceeds trust level"
-                ));
+        if let Some(trust) = trust {
+            if let Some(t) = trust.get(index) {
+                if t.identity_trust == IdentityTrust::Authenticated
+                    && t.trust_level != TrustLevel::AuthenticatedProducer
+                {
+                    return Err(format!(
+                        "record[{index}]: identity trust exceeds trust level"
+                    ));
+                }
             }
         }
     }
@@ -139,7 +117,7 @@ fn aggregate_impl(
         }
     }
 
-    if mode == Mode::Required {
+    if let Some(required) = required {
         for (index, record) in records.iter().enumerate() {
             if record.status != Status::Pass {
                 return Err(format!(
@@ -147,10 +125,9 @@ fn aggregate_impl(
                 ));
             }
         }
-        let present: std::collections::HashSet<&str> = if trust.is_empty() {
-            std::collections::HashSet::new()
-        } else {
-            trust.iter().map(|t| t.test_id).collect()
+        let present: std::collections::HashSet<&str> = match trust {
+            Some(trust) if !trust.is_empty() => trust.iter().map(|t| t.test_id).collect(),
+            _ => std::collections::HashSet::new(),
         };
         for id in required {
             if !present.contains(id) {
@@ -241,9 +218,9 @@ mod tests {
                 TrustLevel::FormatOnly,
                 IdentityTrust::DeclaredNotAttested,
             );
-            assert!(aggregate_required(&[bad], &[bt], &["t1"]).is_err());
+            assert!(aggregate_required(&[bad], &["t1"], &[bt]).is_err());
         }
-        assert!(aggregate_required(&[r], &[t], &["t1"]).is_ok());
+        assert!(aggregate_required(&[r], &["t1"], &[t]).is_ok());
     }
     #[test]
     fn hash_only_cannot_claim_authenticated() {
@@ -253,7 +230,7 @@ mod tests {
             TrustLevel::ArtifactHashResolved,
             IdentityTrust::Authenticated,
         );
-        assert!(aggregate_with_trust(&[r], &[bad]).is_err());
+        assert!(aggregate_required(&[r], &["t1"], &[bad]).is_err());
     }
     #[test]
     fn missing_required_result() {
@@ -263,7 +240,7 @@ mod tests {
             TrustLevel::FormatOnly,
             IdentityTrust::DeclaredNotAttested,
         );
-        assert!(aggregate_required(&[r], &[t], &["t1", "t2"]).is_err());
+        assert!(aggregate_required(&[r], &["t1", "t2"], &[t]).is_err());
     }
     #[test]
     fn empty_expected_set() {
@@ -273,7 +250,7 @@ mod tests {
             TrustLevel::FormatOnly,
             IdentityTrust::DeclaredNotAttested,
         );
-        assert!(aggregate_required(&[r], &[t], &[]).is_err());
+        assert!(aggregate_required(&[r], &[], &[t]).is_err());
     }
     #[test]
     fn default_mode_unchanged_empty_batch() {
@@ -284,6 +261,6 @@ mod tests {
         // IdentityTrust::Authenticated cannot be paired with a non-auth trust level.
         let r = rec(Status::Pass, None);
         let t = trust("t1", TrustLevel::FormatOnly, IdentityTrust::Authenticated);
-        assert!(aggregate_with_trust(&[r], &[t]).is_err());
+        assert!(aggregate_required(&[r], &["t1"], &[t]).is_err());
     }
 }

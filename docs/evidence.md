@@ -30,10 +30,11 @@ Consistency rules:
 
 ## Required aggregation mode
 
-`Mode::Required` (entry point `aggregate_required`) enforces:
+`aggregate_required(records, required, trust)` enforces:
 
 - every record must be `PASS`; any non-PASS is an error.
 - every caller-supplied required result must be present; a missing required result is an error.
 - an empty required set is an error (not an implicit all-pass).
+- `trust` is positional-parallel to `records` (same length); a mismatched length is an error.
 
 Default mode (`aggregate`) is unchanged.
