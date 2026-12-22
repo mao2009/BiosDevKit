@@ -32,6 +32,13 @@ platform and architecture are not interpreted, and no CPU-specific register
 tables are embedded in the validator. Structural JSON Schema alone does **not**
 reject these semantic contradictions.
 
+`abi-adapter-v1` documents are legacy. They stay structurally valid
+and keep the vocabulary-independent checks (duplicate logical registers,
+contradictory flags, malformed fields), but CPU register/width tables are no
+longer embedded in the shared tool, so v1 gets no CPU-width or flag-vocabulary
+check. New adapters use `abi-adapter-v2` with adapter-declared
+`register_widths` and `cpu_flags`.
+
 Stack discipline and return mechanism strings remain **declarations** only.
 No actual reference BIOS or emulator was measured by this PR, and therefore
 this adapter cannot be used to claim a verified calling convention.

@@ -4,6 +4,8 @@ on:
     paths:
       - 'schemas/abi-adapter-v1.schema.json'
       - 'schemas/abi-adapter-v2.schema.json'
+      - 'examples/abi-adapter-pce.synthetic.json'
+      - 'examples/abi-adapter-mcd.synthetic.json'
       - 'examples/abi-adapter-v2-pce.synthetic.json'
       - 'examples/abi-adapter-v2-mcd.synthetic.json'
       - 'examples/abi-adapter-v2-arm60.synthetic.json'
@@ -16,6 +18,8 @@ on:
     paths:
       - 'schemas/abi-adapter-v1.schema.json'
       - 'schemas/abi-adapter-v2.schema.json'
+      - 'examples/abi-adapter-pce.synthetic.json'
+      - 'examples/abi-adapter-mcd.synthetic.json'
       - 'examples/abi-adapter-v2-pce.synthetic.json'
       - 'examples/abi-adapter-v2-mcd.synthetic.json'
       - 'examples/abi-adapter-v2-arm60.synthetic.json'

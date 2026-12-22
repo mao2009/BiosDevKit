@@ -26,9 +26,6 @@ def _extract_register_widths(doc):
         if not _is_positive_int(val):
             errors.append(f"invalid width for {key}: expected positive integer")
             continue
-        if key in widths:
-            errors.append(f"duplicate register name: {key}")
-            continue
         widths[key] = val
     if errors:
         return None, errors
@@ -61,7 +58,12 @@ def _extract_cpu_flags(doc):
 
 
 def validate_semantics(doc):
-    """Return structural-independent CPU register/flag consistency problems."""
+    """Return structural-independent adapter consistency problems.
+
+    For v2 adapters the CPU vocabulary comes from the adapter document.
+    v1 adapters are legacy: only vocabulary-independent checks run, because
+    CPU register tables are no longer embedded in this shared tool.
+    """
     errors = []
     if not isinstance(doc, dict):
         return ["adapter must be object"]
@@ -72,10 +74,13 @@ def validate_semantics(doc):
     if not isinstance(platform, str) or not platform:
         errors.append("platform must be string")
 
-    widths, width_errors = _extract_register_widths(doc)
-    errors.extend(width_errors)
-    flags_vocab, flag_errors = _extract_cpu_flags(doc)
-    errors.extend(flag_errors)
+    if doc.get("schema_version") == 1:
+        widths, flags_vocab = None, None
+    else:
+        widths, width_errors = _extract_register_widths(doc)
+        errors.extend(width_errors)
+        flags_vocab, flag_errors = _extract_cpu_flags(doc)
+        errors.extend(flag_errors)
 
     seen = set()
     registers = doc.get("registers", [])
