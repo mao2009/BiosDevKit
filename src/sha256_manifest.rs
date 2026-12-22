@@ -236,7 +236,6 @@ pub fn verify_manifest(
                 path: entry.path.clone(),
             });
         }
-        let actual_size = meta.len();
 
         // Build a single-entry mapping and use safe resolution.
         let mut mapping = HashMap::new();
@@ -253,6 +252,15 @@ pub fn verify_manifest(
                 return Err(ManifestError::Resolution {
                     path: entry.path.clone(),
                     detail,
+                });
+            }
+        };
+        let actual_size = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                return Err(ManifestError::Io {
+                    path: entry.path.clone(),
+                    detail: e.to_string(),
                 });
             }
         };
