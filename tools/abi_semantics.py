@@ -74,7 +74,8 @@ def validate_semantics(doc):
     if not isinstance(platform, str) or not platform:
         errors.append("platform must be string")
 
-    if doc.get("schema_version") == 1:
+    version = doc.get("schema_version")
+    if isinstance(version, int) and not isinstance(version, bool) and version == 1:
         widths, flags_vocab = None, None
     else:
         widths, width_errors = _extract_register_widths(doc)
