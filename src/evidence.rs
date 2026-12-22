@@ -317,6 +317,27 @@ mod tests {
         assert!(aggregate_required(&[r], &["t1", "t2"], &[t]).is_err());
     }
     #[test]
+    fn required_mode_rejects_non_required_non_pass() {
+        // All records must PASS, not only the required IDs.
+        let records = [
+            rec(Status::Pass, None),
+            rec(Status::Skip, Some("optional skipped")),
+        ];
+        let t1 = trust(
+            "t1",
+            TrustLevel::FormatOnly,
+            IdentityTrust::DeclaredNotAttested,
+        );
+        let t2 = trust(
+            "t2",
+            TrustLevel::FormatOnly,
+            IdentityTrust::DeclaredNotAttested,
+        );
+        let err = aggregate_required(&records, &["t1"], &[t1, t2]).unwrap_err();
+        assert!(err.contains("non-PASS outcome"), "{err}");
+    }
+
+    #[test]
     fn empty_expected_set() {
         let r = rec(Status::Pass, None);
         let t = trust(
