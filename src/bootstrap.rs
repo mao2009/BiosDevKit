@@ -2,7 +2,7 @@
 //! validation, and a read-only doctor.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "project.json";
 
@@ -98,17 +98,45 @@ pub fn init(target: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    let mut written = Vec::new();
+    let mut written: Vec<PathBuf> = Vec::new();
     for (rel, content) in TEMPLATE_FILES {
         let dest = target.join(rel);
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                rollback(&written, target);
+                return Err(format!("creating {}: {e}", parent.display()));
+            }
         }
-        fs::write(&dest, content).map_err(|e| format!("writing {}: {e}", dest.display()))?;
-        written.push((*rel).to_string());
+        if let Err(e) = fs::write(&dest, content) {
+            rollback(&written, target);
+            return Err(format!("writing {}: {e}", dest.display()));
+        }
+        written.push(dest);
     }
-    Ok(written)
+    Ok(TEMPLATE_FILES
+        .iter()
+        .map(|(rel, _)| (*rel).to_string())
+        .collect())
+}
+
+/// Undo a partial materialization so the target can be retried.
+fn rollback(written: &[PathBuf], target: &Path) {
+    for path in written.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+    remove_empty_dirs(target);
+}
+
+fn remove_empty_dirs(root: &Path) {
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                remove_empty_dirs(&path);
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
 }
 
 pub fn validate_manifest(document: &serde_json::Value) -> Result<(), String> {
@@ -338,6 +366,10 @@ mod tests {
                 .next()
                 .unwrap_or("");
             assert_eq!(reference.len(), 40, "action is not SHA-pinned: {line}");
+            assert!(
+                reference.chars().all(|c| c.is_ascii_hexdigit()),
+                "action ref is not a commit SHA: {line}"
+            );
         }
     }
 
@@ -356,6 +388,21 @@ mod tests {
             "stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn rollback_removes_partial_template() {
+        let t = temp_dir("rollback");
+        fs::create_dir_all(t.join(".github/workflows")).unwrap();
+        fs::write(t.join(".github/workflows/ci.yml"), "x").unwrap();
+        fs::write(t.join("README.md"), "x").unwrap();
+        let written = vec![t.join(".github/workflows/ci.yml"), t.join("README.md")];
+        rollback(&written, &t);
+        assert!(
+            fs::read_dir(&t).unwrap().next().is_none(),
+            "target not recovered"
         );
         let _ = fs::remove_dir_all(&t);
     }

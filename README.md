@@ -27,8 +27,8 @@ biosdevkit init <target>   # materialize the minimal project template
 biosdevkit doctor [path]   # read-only check: 0 ok, 1 missing, 2 unsupported
 ```
 
-`init` refuses a non-empty target unless it is already an identical initialized
-project (idempotent re-run), never overwrites files, and embeds no media.
+`init` refuses a non-empty target unless it already contains this template
+unchanged (idempotent re-run), never overwrites files, and embeds no media.
 `doctor` never installs packages and never runs `sudo`.
 
 ## Contributing
