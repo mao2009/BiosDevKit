@@ -17,7 +17,7 @@ enum Command {
     About,
     /// Validate Trace Event v1 JSONL from a file or standard input (-).
     ValidateTrace { input: String },
-    /// Check a 3DO XBUS/CLIO trace for DIPIR and READ sector-count regressions.
+    /// Check a 3DO XBUS/CLIO trace for DIPIR, MEI, FIFO and warm-reset regressions.
     ValidateXbusTrace { input: String },
 }
 

@@ -1,3 +1,12 @@
 {"schema_version":1,"sequence":0,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"dipir","dipir1":"0x8000","dipir2":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
 {"schema_version":1,"sequence":1,"cpu":"arm60","event":"device_event","registers":{},"address":"0x034005C0","details":{"kind":"mmio","access":"read","pc":"0x03004B20"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
-{"schema_version":1,"sequence":2,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_command","bytes":"10 00 02 00 01 00 00","sectors":1},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":2,"cpu":"arm60","event":"memory_write","registers":{},"address":"0x03400028","details":{"kind":"cstat","value":"0x30"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":3,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"dipir","dipir1":"0x8000","dipir2":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":4,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_command","bytes":"10 00 02 00 01 00 00","sectors":1},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":5,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_command","bytes":"10 00 02 00 00 00 01","sectors":0},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":6,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_reply","status":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":7,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_reply","status":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":8,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"boot_cell","cell":"0x34","value":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":9,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"boot_cell","cell":"0x40","value":"0x03000102"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":10,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"warm_reset","cstat":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":11,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"warm_reset","cstat":"0x40"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}

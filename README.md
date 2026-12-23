@@ -16,8 +16,10 @@ This project does **not** bundle proprietary BIOS images, commercial game ROMs, 
 
 `biosdevkit validate-xbus-trace <trace.jsonl|->` validates a 3DO CLIO/XBUS
 trace carried in the Trace Event v1 JSONL envelope. It flags XBUS FIFO
-command/data accesses while a DIPIR CURRENT latch is set and MEI READ packets
-whose sector count is not big-endian in command bytes 4..6. The schema is
+command/data accesses while a DIPIR CURRENT latch is set, MEI READ packets
+whose sector count is not big-endian in command bytes 4..6 or is out of range,
+FIFO request/reply framing errors, and an incoherent warm-reset handshake. The
+schema is
 [`schemas/xbus-trace-v1.schema.json`](schemas/xbus-trace-v1.schema.json), with
 synthetic fixtures under `examples/xbus-trace.*.synthetic.jsonl`. See
 [docs/xbus-trace.md](docs/xbus-trace.md) for the event fields, rules and
