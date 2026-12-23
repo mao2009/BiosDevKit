@@ -181,14 +181,15 @@ pub fn validate_vector_table(
         literal_slots: 0,
         targets: Vec::new(),
     };
-    let mut literal_slot: Option<usize> = None;
+    // Slots that hold the literal of a preceding `LDR pc` vector. The
+    // literal may be anywhere later in the table, not only the next word.
+    let mut literal_slots = [false; Profile::VECTOR_COUNT];
     for index in 0..Profile::VECTOR_COUNT {
         let address = table_address.wrapping_add(index as u32 * 4);
         let word = be32(image, table_offset + index * 4)
             .map_err(|_| format!("vector {index} is outside the image"))?;
-        if literal_slot == Some(index) {
+        if literal_slots[index] {
             summary.literal_slots += 1;
-            literal_slot = None;
             continue;
         }
         if word == 0 {
@@ -211,8 +212,13 @@ pub fn validate_vector_table(
                 .checked_sub(image_base)
                 .ok_or_else(|| format!("vector {index} literal is below the image base"))?
                 as usize;
-            if literal == address.wrapping_add(4) {
-                literal_slot = Some(index + 1);
+            if let Some(delta) = literal.checked_sub(table_address) {
+                if delta % 4 == 0 {
+                    let slot = (delta / 4) as usize;
+                    if slot < Profile::VECTOR_COUNT && slot > index {
+                        literal_slots[slot] = true;
+                    }
+                }
             }
             be32(image, literal_offset)
                 .map_err(|_| format!("vector {index} literal is outside the image"))?
@@ -432,14 +438,23 @@ pub fn validate_rom(image: &[u8]) -> Report {
                 );
                 ranges_ok = false;
             }
-            match tag.offset.checked_add(tag.size) {
+            // RomTag offsets are relative to the table block, so the ROM
+            // range is [block + offset, block + offset + size).
+            match Profile::ROMTAG_BLOCK
+                .checked_add(tag.offset)
+                .and_then(|start| start.checked_add(tag.size))
+            {
                 Some(end) if end <= Profile::ROM_SIZE => {}
                 _ => {
                     report.fail(
                         "rom.romtag_records",
                         format!(
-                            "RomTag {:#04x}/{:#04x} range {:#x}+{:#x} is outside the ROM",
-                            tag.subsystem, tag.kind, tag.offset, tag.size
+                            "RomTag {:#04x}/{:#04x} range {:#x}+{:#x} from block {:#x} is outside the ROM",
+                            tag.subsystem,
+                            tag.kind,
+                            tag.offset,
+                            tag.size,
+                            Profile::ROMTAG_BLOCK
                         ),
                     );
                     ranges_ok = false;
@@ -457,8 +472,8 @@ pub fn validate_rom(image: &[u8]) -> Report {
         match dipir.as_slice() {
             [] => report.fail("rom.dipir_tag", "no ROM_DIPIR (0x10/0x20) record"),
             [tag] => {
-                let absolute = Profile::ROMTAG_BLOCK + tag.offset;
-                let end = absolute.checked_add(tag.size);
+                let absolute = Profile::ROMTAG_BLOCK.checked_add(tag.offset);
+                let end = absolute.and_then(|absolute| absolute.checked_add(tag.size));
                 if tag.extra != Profile::RESIDENT_BASE {
                     report.fail(
                         "rom.dipir_tag",
@@ -485,7 +500,7 @@ pub fn validate_rom(image: &[u8]) -> Report {
                         "rom.dipir_tag",
                         "dipir record overlaps the kernel placeholder",
                     );
-                } else {
+                } else if let Some(absolute) = absolute {
                     report.pass(
                         "rom.dipir_tag",
                         format!(
@@ -508,6 +523,8 @@ pub fn validate_rom(image: &[u8]) -> Report {
                         ),
                         Err(error) => report.fail("rom.dipir_table", error),
                     }
+                } else {
+                    report.fail("rom.dipir_tag", "dipir record address overflows the ROM");
                 }
             }
             _ => report.fail("rom.dipir_tag", "multiple ROM_DIPIR records"),
@@ -520,19 +537,24 @@ pub fn validate_rom(image: &[u8]) -> Report {
         match kernel.as_slice() {
             [] => report.fail("rom.kernel_tag", "no ROM_KERNEL_CD (0x10/0x31) record"),
             [tag] => {
-                let absolute = Profile::ROMTAG_BLOCK + tag.offset;
-                if absolute == Profile::KERNEL_PLACEHOLDER - Profile::ROM_BASE
+                let absolute = Profile::ROMTAG_BLOCK.checked_add(tag.offset);
+                if absolute == Some(Profile::KERNEL_PLACEHOLDER - Profile::ROM_BASE)
                     && tag.size == Profile::KERNEL_HEADER_SIZE
                 {
                     report.pass(
                         "rom.kernel_tag",
-                        format!("placeholder header {:#x} bytes at {absolute:#x}", tag.size),
+                        format!(
+                            "placeholder header {:#x} bytes at {:#x}",
+                            tag.size,
+                            Profile::KERNEL_PLACEHOLDER - Profile::ROM_BASE
+                        ),
                     );
                 } else {
                     report.fail(
                         "rom.kernel_tag",
                         format!(
-                            "kernel record {absolute:#x}+{:#x}, expected {:#x}+{:#x}",
+                            "kernel record block+{:#x}+{:#x}, expected {:#x}+{:#x}",
+                            tag.offset,
                             tag.size,
                             Profile::KERNEL_PLACEHOLDER - Profile::ROM_BASE,
                             Profile::KERNEL_HEADER_SIZE
@@ -614,7 +636,7 @@ fn code_ranges(
         .filter(|symbol| symbol.is_function() && symbol.shndx as usize == section_index)
         .map(|symbol| {
             (
-                symbol.value,
+                symbol.value.max(section.addr),
                 symbol.value.saturating_add(symbol.size).min(section_end),
             )
         })
@@ -905,12 +927,10 @@ pub fn validate_elf(data: &[u8]) -> Report {
         Ok(Some(index)) => {
             let section = elf.section_headers[index];
             let size = section.size;
+            let section_end = section.addr.checked_add(size);
             let placement_ok = section.addr == Profile::RESIDENT_BASE
                 && size >= Profile::DIPIR_TABLE_SIZE
-                && section
-                    .addr
-                    .checked_add(size)
-                    .is_some_and(|end| end <= Profile::RESIDENT_WINDOW_END);
+                && section_end.is_some_and(|end| end <= Profile::RESIDENT_WINDOW_END);
             if placement_ok {
                 report.pass(
                     "elf.resident",
@@ -960,7 +980,7 @@ pub fn validate_elf(data: &[u8]) -> Report {
                 (start, end, declared_size, declared_load)
             {
                 let consistent = start.value == section.addr
-                    && end.value == section.addr + size
+                    && section_end == Some(end.value)
                     && declared_size.value == size
                     && load == Some(declared_load.value);
                 if consistent {
@@ -1000,7 +1020,7 @@ pub fn validate_elf(data: &[u8]) -> Report {
                     None => vector_errors.push(format!("{name} is missing")),
                     Some(symbol) => {
                         if symbol.value < section.addr
-                            || symbol.value >= section.addr + size
+                            || section_end.is_none_or(|end| symbol.value >= end)
                             || symbol.value % 4 != 0
                         {
                             vector_errors.push(format!(
@@ -1059,7 +1079,7 @@ fn validate_isa(elf: &Elf32, symbols: &[Symbol], report: &mut Report) {
             continue;
         }
         for (start, end) in ranges {
-            let offset = (start - section.addr) as usize;
+            let offset = start.saturating_sub(section.addr) as usize;
             let length = (end - start) as usize;
             let Some(code) = data.get(offset..offset + length) else {
                 report.fail(
@@ -1139,24 +1159,26 @@ pub fn cross_check_rom_elf(rom: &[u8], elf_data: &[u8]) -> Report {
     };
     match (dipir, resident) {
         (Some(tag), Some(section)) => {
-            let tag_load = Profile::ROMTAG_BLOCK + tag.offset;
+            let tag_load = Profile::ROMTAG_BLOCK.checked_add(tag.offset);
+            let tag_address = tag_load.and_then(|load| Profile::ROM_BASE.checked_add(load));
             let section_load = section_load_address(&elf, &section);
-            if section_load == Some(Profile::ROM_BASE + tag_load)
-                && tag.size == section.size
-                && tag.extra == section.addr
+            if section_load == tag_address && tag.size == section.size && tag.extra == section.addr
             {
                 report.pass(
                     "cross.resident",
                     format!(
-                        "RomTag {tag_load:#x}+{:#x} -> {:#x} matches .resident",
-                        tag.size, section.addr
+                        "RomTag {:#x}+{:#x} -> {:#x} matches .resident",
+                        tag_load.unwrap_or_default(),
+                        tag.size,
+                        section.addr
                     ),
                 );
             } else {
                 report.fail(
                     "cross.resident",
                     format!(
-                        "RomTag {tag_load:#x}+{:#x} -> {:#x} disagrees with .resident {}+{:#x} -> {:#x}",
+                        "RomTag {:#x}+{:#x} -> {:#x} disagrees with .resident {}+{:#x} -> {:#x}",
+                        tag_load.unwrap_or_default(),
                         tag.size,
                         tag.extra,
                         section_load.map_or("unmapped".to_string(), |load| format!("{load:#010x}")),
@@ -1170,21 +1192,25 @@ pub fn cross_check_rom_elf(rom: &[u8], elf_data: &[u8]) -> Report {
     }
     match (kernel, elf.find_section(".kernel_placeholder")) {
         (Some(tag), Ok(Some(index))) => {
-            let tag_address = Profile::ROMTAG_BLOCK + tag.offset;
+            let tag_address = Profile::ROMTAG_BLOCK.checked_add(tag.offset);
+            let tag_vma = tag_address.and_then(|address| Profile::ROM_BASE.checked_add(address));
             let section = elf.section_headers[index];
-            if Profile::ROM_BASE + tag_address == section.addr
-                && tag.size == Profile::KERNEL_HEADER_SIZE
-            {
+            if tag_vma == Some(section.addr) && tag.size == Profile::KERNEL_HEADER_SIZE {
                 report.pass(
                     "cross.kernel",
-                    format!("kernel placeholder {tag_address:#x} matches the ELF section"),
+                    format!(
+                        "kernel placeholder {:#x} matches the ELF section",
+                        tag_address.unwrap_or_default()
+                    ),
                 );
             } else {
                 report.fail(
                     "cross.kernel",
                     format!(
-                        "RomTag kernel {tag_address:#x}+{:#x} disagrees with ELF section {:#x}",
-                        tag.size, section.addr
+                        "RomTag kernel {:#x}+{:#x} disagrees with ELF section {:#x}",
+                        tag_address.unwrap_or_default(),
+                        tag.size,
+                        section.addr
                     ),
                 );
             }
@@ -1212,7 +1238,9 @@ pub fn validate(rom: &[u8], elf: Option<&[u8]>) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platforms::three_do::elf32::fixture::{single_load, single_load_endian};
+    use crate::platforms::three_do::elf32::fixture::{
+        put_u16, put_u32, single_load, single_load_endian,
+    };
 
     const RESIDENT_LOAD: u32 = 0x3000;
     const RESIDENT_SIZE: u32 = 0x154;
@@ -1373,6 +1401,34 @@ mod tests {
         let mut rom = sample_rom();
         write_tag(&mut rom, 1, 0x10, 0x31, 0, Profile::KERNEL_HEADER_SIZE, 0);
         expect_fail(&rom, "rom.kernel_tag");
+
+        // offset + size fits in the ROM, but the range is relative to the
+        // 0x1000 RomTag block, so it actually ends past the image.
+        let mut rom = sample_rom();
+        write_tag(&mut rom, 2, 0x20, 0x01, 0xFF000, 0x1000, 0);
+        expect_fail(&rom, "rom.romtag_records");
+    }
+
+    #[test]
+    fn malformed_romtag_offsets_fail_without_panicking() {
+        let mut rom = sample_rom();
+        write_tag(
+            &mut rom,
+            0,
+            0x10,
+            0x20,
+            0xFFFF_FFF0,
+            RESIDENT_SIZE,
+            Profile::RESIDENT_BASE,
+        );
+        let report = validate_rom(&rom);
+        assert!(!report.passed());
+        assert!(has(&report, "rom.romtag_records", Status::Fail));
+        assert!(has(&report, "rom.dipir_tag", Status::Fail));
+        assert!(cross_check_rom_elf(&rom, &sample_elf())
+            .checks
+            .iter()
+            .any(|check| { check.status == Status::Fail }));
     }
 
     #[test]
@@ -1415,6 +1471,20 @@ mod tests {
         assert_eq!(summary.unhandled, 7);
         assert_eq!(summary.literal_slots, 0);
         assert_eq!(summary.targets, vec![0x1000]);
+    }
+
+    #[test]
+    fn vector_helper_accepts_non_adjacent_literals() {
+        let mut image = vec![0u8; 0x100];
+        // ldr pc, [pc, #4] at index 0: the literal is at index 3, not 1.
+        write32(&mut image, 0, 0xE59F_F004);
+        write32(&mut image, 4, branch_word(4, 0x1000));
+        write32(&mut image, 8, branch_word(8, 0x1004));
+        write32(&mut image, 12, 0x1008);
+        let summary = validate_vector_table(&image, 0, 0).unwrap();
+        assert_eq!(summary.installed, 3);
+        assert_eq!(summary.literal_slots, 1);
+        assert_eq!(summary.targets, vec![0x1008, 0x1000, 0x1004]);
     }
 
     #[test]
@@ -1471,6 +1541,68 @@ mod tests {
             PF_X,
             &code,
         )
+    }
+
+    /// ELF with a `.resident` section of `size` bytes and the matching
+    /// placement symbols, so resident checks run against arbitrary sizes.
+    fn resident_elf(size: u32) -> Vec<u8> {
+        let endian = Endianness::Big;
+        let mut image = vec![0u8; 0x300];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1;
+        image[5] = 2;
+        image[6] = 1;
+        put_u16(&mut image, 16, ET_EXEC, endian);
+        put_u16(&mut image, 18, EM_ARM, endian);
+        put_u32(&mut image, 20, 1, endian);
+        put_u32(&mut image, 24, Profile::ROM_BASE, endian);
+        put_u32(&mut image, 32, 0x200, endian);
+        put_u16(&mut image, 40, 52, endian);
+        put_u16(&mut image, 46, 40, endian);
+        put_u16(&mut image, 48, 5, endian);
+        put_u16(&mut image, 50, 4, endian);
+        let shstr = b"\0.resident\0.symtab\0.strtab\0.shstrtab\0";
+        image[0x100..0x100 + shstr.len()].copy_from_slice(shstr);
+        let strtab =
+            b"\0__resident_start\0__resident_end\0__resident_size\0__resident_load\0vec_reset\0";
+        image[0x128..0x128 + strtab.len()].copy_from_slice(strtab);
+        for (index, (name, value)) in [
+            (1u32, 0x200u32),
+            (18, 0x354),
+            (33, 0x154),
+            (49, 0x0300_7988),
+            (65, 0x200),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let base = 0x180 + (index + 1) * 16;
+            put_u32(&mut image, base, *name, endian);
+            put_u32(&mut image, base + 4, *value, endian);
+            put_u16(&mut image, base + 14, 1, endian);
+        }
+        let sections: [[u32; 10]; 5] = [
+            [0; 10],
+            [1, 1, 6, 0x200, 0x1000, size, 0, 0, 4, 0],
+            [11, 2, 0, 0, 0x180, 96, 3, 6, 4, 16],
+            [19, 3, 0, 0, 0x128, 75, 0, 0, 1, 0],
+            [27, 3, 0, 0, 0x100, 37, 0, 0, 1, 0],
+        ];
+        for (index, fields) in sections.iter().enumerate() {
+            for (field, value) in fields.iter().enumerate() {
+                put_u32(&mut image, 0x200 + index * 40 + field * 4, *value, endian);
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn oversized_resident_section_fails_without_panicking() {
+        let report = validate_elf(&resident_elf(0xFFFF_FEFF));
+        assert!(!report.passed());
+        assert!(has(&report, "elf.resident", Status::Fail));
+        assert!(has(&report, "elf.resident_symbols", Status::Fail));
+        assert!(has(&report, "elf.exception_vectors", Status::Fail));
     }
 
     #[test]

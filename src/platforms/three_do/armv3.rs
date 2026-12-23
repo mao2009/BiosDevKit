@@ -155,6 +155,8 @@ mod tests {
             (0xE1C1_00B0, Issue::HalfwordTransfer),   // strh r0, [r1]
             (0xE1D1_00D0, Issue::HalfwordTransfer),   // ldrsb r0, [r1]
             (0xE1D1_00F0, Issue::HalfwordTransfer),   // ldrsh r0, [r1]
+            (0xE1C1_00D0, Issue::HalfwordTransfer),   // ldrd r0, [r1]
+            (0xE1C1_00F0, Issue::HalfwordTransfer),   // strd r0, [r1]
             (0xF000_0000, Issue::ReservedCondition),  // NV condition
         ] {
             assert_eq!(check(word), Some(issue), "accepted {word:#010x}");
