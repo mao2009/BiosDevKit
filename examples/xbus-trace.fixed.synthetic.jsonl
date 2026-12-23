@@ -1,0 +1,5 @@
+{"schema_version":1,"sequence":0,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"dipir","dipir1":"0x8000","dipir2":"0x0"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":1,"cpu":"arm60","event":"memory_write","registers":{},"address":"0x03400028","details":{"kind":"cstat","value":"0x30"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":2,"cpu":"arm60","event":"memory_write","registers":{},"address":"0x03400580","details":{"kind":"mmio","access":"write","value":"0x0","pc":"0x03004B1C"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":3,"cpu":"arm60","event":"device_event","registers":{},"details":{"kind":"xbus_command","bytes":"10 00 02 00 00 00 01","sectors":1},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}
+{"schema_version":1,"sequence":4,"cpu":"arm60","event":"device_event","registers":{},"address":"0x034005C0","details":{"kind":"mmio","access":"read","pc":"0x03004B20"},"run_id":"xbus-synthetic","stream_id":"xbus-trace"}

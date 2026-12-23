@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "3DO XBUS trace event v1 (one JSONL line)",
+  "description": "A Trace Event v1 envelope whose details.kind carries one 3DO CLIO/XBUS observation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "sequence",
+    "cpu",
+    "event",
+    "registers",
+    "details",
+    "run_id",
+    "stream_id"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "sequence": { "type": "integer", "minimum": 0 },
+    "cpu": { "type": "string", "minLength": 1 },
+    "event": {
+      "enum": [
+        "bios_call",
+        "bios_return",
+        "interrupt",
+        "memory_write",
+        "device_event"
+      ]
+    },
+    "registers": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "address": { "$ref": "#/$defs/hex" },
+    "details": {
+      "oneOf": [
+        { "$ref": "#/$defs/dipir" },
+        { "$ref": "#/$defs/cstat" },
+        { "$ref": "#/$defs/mmio" },
+        { "$ref": "#/$defs/xbus_command" }
+      ]
+    },
+    "run_id": { "type": "string", "minLength": 1 },
+    "stream_id": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "hex": {
+      "type": "string",
+      "pattern": "^(0[xX])?[0-9A-Fa-f]+$"
+    },
+    "u64": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "$ref": "#/$defs/hex" }
+      ]
+    },
+    "dipir": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "dipir1", "dipir2"],
+      "properties": {
+        "kind": { "const": "dipir" },
+        "dipir1": { "$ref": "#/$defs/u64" },
+        "dipir2": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "cstat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": { "const": "cstat" },
+        "value": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "mmio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "access"],
+      "properties": {
+        "kind": { "const": "mmio" },
+        "access": { "enum": ["read", "write"] },
+        "value": { "$ref": "#/$defs/u64" },
+        "pc": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "xbus_command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "bytes"],
+      "properties": {
+        "kind": { "const": "xbus_command" },
+        "bytes": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9A-Fa-f]{2}( [0-9A-Fa-f]{2}){6}$"
+            },
+            {
+              "type": "array",
+              "minItems": 7,
+              "maxItems": 7,
+              "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+            }
+          ]
+        },
+        "sectors": { "$ref": "#/$defs/u64" }
+      }
+    }
+  }
+}

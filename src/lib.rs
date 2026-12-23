@@ -7,3 +7,4 @@ pub mod evidence_import;
 pub mod trace_diff;
 pub mod trace_ingest;
 pub mod traces;
+pub mod xbus_trace;
