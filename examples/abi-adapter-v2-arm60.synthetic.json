@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "platform": "arm60",
+  "architecture": "armv3",
+  "api_id": "synthetic.arm60.return",
+  "entry_point": "symbol:synthetic_armv3_api",
+  "register_widths": {
+    "r0": 32,
+    "r1": 32,
+    "r2": 32,
+    "r3": 32,
+    "r4": 32,
+    "r5": 32,
+    "r6": 32,
+    "r7": 32,
+    "r8": 32,
+    "r9": 32,
+    "r10": 32,
+    "r11": 32,
+    "r12": 32,
+    "r13": 32,
+    "r14": 32,
+    "r15": 32,
+    "cpsr": 32
+  },
+  "cpu_flags": [
+    "N",
+    "Z",
+    "C",
+    "V"
+  ],
+  "registers": [
+    {
+      "logical": "argument0",
+      "physical": "r0",
+      "direction": "input",
+      "width_bits": 32
+    }
+  ],
+  "flags": {
+    "preserved": [
+      "N"
+    ],
+    "clobbered": [
+      "Z"
+    ]
+  },
+  "stack": {
+    "entry": "synthetic ARM stack",
+    "exit": "synthetic balanced return",
+    "return_address": "synthetic caller return in link register"
+  },
+  "return_state": {
+    "mechanism": "synthetic MOV PC, LR",
+    "pc_source": "synthetic link register"
+  }
+}
