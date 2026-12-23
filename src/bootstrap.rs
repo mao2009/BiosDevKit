@@ -423,10 +423,12 @@ mod tests {
         fs::create_dir_all(t.join("keep/nested")).unwrap();
         fs::write(t.join("keep/nested/data"), "x").unwrap();
         let created_dir = t.join("created");
-        fs::create_dir(&created_dir).unwrap();
-        let created_file = created_dir.join("f");
+        let created_sub = created_dir.join("sub");
+        fs::create_dir_all(&created_sub).unwrap();
+        let created_file = created_sub.join("f");
         fs::write(&created_file, "y").unwrap();
-        rollback(&[created_file], std::slice::from_ref(&created_dir));
+        // Nested created dirs in creation order: rollback must run in reverse.
+        rollback(&[created_file], &[created_dir.clone(), created_sub]);
         assert!(!created_dir.exists(), "created directory not removed");
         assert!(
             t.join("keep/nested/data").exists(),
@@ -457,6 +459,12 @@ mod tests {
         std::os::unix::fs::symlink(&outside, t.join("link")).unwrap();
         rollback(&[], &[t.join("link")]);
         assert!(outside.join("data").exists(), "symlink target touched");
+        assert!(
+            fs::symlink_metadata(t.join("link"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "symlink itself was removed"
+        );
         let _ = fs::remove_dir_all(&t);
         let _ = fs::remove_dir_all(&outside);
     }
