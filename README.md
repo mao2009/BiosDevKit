@@ -10,6 +10,11 @@ BiosDevKit aims to provide architecture-neutral tooling for BIOS contract valida
 - Sega Mega-CD (planned adapter)
 - Sega Saturn (planned adapter)
 
+Implemented platform profiles:
+
+- 3DO (ARM60, big endian): boot ROM and ELF validation; see
+  [docs/3do-profile.md](docs/3do-profile.md).
+
 This project does **not** bundle proprietary BIOS images, commercial game ROMs, or copyrighted firmware data. A test passing does not imply system-wide compatibility.
 
 ## Roadmap

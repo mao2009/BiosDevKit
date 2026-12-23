@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod evidence;
 pub mod evidence_import;
 pub mod observation;
+pub mod platforms;
 pub mod sha256_manifest;
 pub mod trace_diff;
 pub mod trace_ingest;
