@@ -1,7 +1,8 @@
 //! Minimal project bootstrap: static template materialization, manifest
 //! validation, and a read-only doctor.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "project.json";
@@ -90,30 +91,21 @@ pub fn init(target: &Path) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
 
-    // Never overwrite: check every destination first.
-    for (rel, _) in TEMPLATE_FILES {
-        let dest = target.join(rel);
-        if dest.exists() {
-            return Err(format!("collision: {rel} already exists"));
-        }
-    }
-
-    let mut written: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for (rel, content) in TEMPLATE_FILES {
         let dest = target.join(rel);
         if let Some(parent) = dest.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                rollback(&written, target);
+            if let Err(e) = create_dirs_tracked(parent, &mut dirs) {
+                rollback(&files, &dirs);
                 return Err(format!("creating {}: {e}", parent.display()));
             }
         }
-        if let Err(e) = fs::write(&dest, content) {
-            // A partially written file is not in `written` yet.
-            let _ = fs::remove_file(&dest);
-            rollback(&written, target);
-            return Err(format!("writing {}: {e}", dest.display()));
+        if let Err(e) = write_new_file(&dest, content) {
+            rollback(&files, &dirs);
+            return Err(e);
         }
-        written.push(dest);
+        files.push(dest);
     }
     Ok(TEMPLATE_FILES
         .iter()
@@ -121,23 +113,49 @@ pub fn init(target: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Undo a partial materialization so the target can be retried.
-fn rollback(written: &[PathBuf], target: &Path) {
-    for path in written.iter().rev() {
-        let _ = fs::remove_file(path);
+/// Create `dir` and missing ancestors, recording only the directories this
+/// call created (outermost first). An existing directory is never recorded,
+/// and a symlink is treated as existing rather than traversed for deletion.
+fn create_dirs_tracked(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if dir.exists() {
+        return Ok(());
     }
-    remove_empty_dirs(target);
+    if let Some(parent) = dir.parent() {
+        create_dirs_tracked(parent, created)?;
+    }
+    fs::create_dir(dir)?;
+    created.push(dir.to_path_buf());
+    Ok(())
 }
 
-fn remove_empty_dirs(root: &Path) {
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                remove_empty_dirs(&path);
-                let _ = fs::remove_dir(&path);
-            }
-        }
+/// Create `dest` exclusively and write `content`.
+///
+/// An existing file is never opened, truncated or removed, even if it appeared
+/// after the caller's emptiness check. A file created here is removed again if
+/// the write fails.
+fn write_new_file(dest: &Path, content: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("creating {}: {e}", dest.display()))?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(format!("writing {}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Undo a partial materialization using only the paths this run created, in
+/// reverse order. `remove_dir` refuses non-empty directories, so third-party
+/// content is never deleted.
+fn rollback(files: &[PathBuf], dirs: &[PathBuf]) {
+    for path in files.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+    for path in dirs.iter().rev() {
+        let _ = fs::remove_dir(path);
     }
 }
 
@@ -238,6 +256,8 @@ pub fn doctor(target: &Path) -> DoctorReport {
     let manifest_path = target.join(MANIFEST_FILE);
     if !manifest_path.exists() {
         missing.push(format!("missing {}", MANIFEST_FILE));
+    } else if !manifest_path.is_file() {
+        missing.push(format!("not a file: {}", MANIFEST_FILE));
     } else {
         match fs::read_to_string(&manifest_path) {
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -259,8 +279,11 @@ pub fn doctor(target: &Path) -> DoctorReport {
     }
 
     for rel in REQUIRED_FILES.iter().filter(|rel| **rel != MANIFEST_FILE) {
-        if !target.join(rel).exists() {
+        let path = target.join(rel);
+        if !path.exists() {
             missing.push(format!("missing {rel}"));
+        } else if !path.is_file() {
+            missing.push(format!("not a file: {rel}"));
         }
     }
 
@@ -395,17 +418,64 @@ mod tests {
     }
 
     #[test]
-    fn rollback_removes_partial_template() {
+    fn rollback_removes_only_created_paths() {
         let t = temp_dir("rollback");
-        fs::create_dir_all(t.join(".github/workflows")).unwrap();
-        fs::write(t.join(".github/workflows/ci.yml"), "x").unwrap();
-        fs::write(t.join("README.md"), "x").unwrap();
-        let written = vec![t.join(".github/workflows/ci.yml"), t.join("README.md")];
-        rollback(&written, &t);
+        fs::create_dir_all(t.join("keep/nested")).unwrap();
+        fs::write(t.join("keep/nested/data"), "x").unwrap();
+        let created_dir = t.join("created");
+        let created_sub = created_dir.join("sub");
+        fs::create_dir_all(&created_sub).unwrap();
+        let created_file = created_sub.join("f");
+        fs::write(&created_file, "y").unwrap();
+        // Nested created dirs in creation order: rollback must run in reverse.
+        rollback(&[created_file], &[created_dir.clone(), created_sub]);
+        assert!(!created_dir.exists(), "created directory not removed");
         assert!(
-            fs::read_dir(&t).unwrap().next().is_none(),
-            "target not recovered"
+            t.join("keep/nested/data").exists(),
+            "pre-existing data was removed"
         );
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn rollback_keeps_non_empty_directory() {
+        let t = temp_dir("rollbacknonempty");
+        let d = t.join("d");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("third-party"), "x").unwrap();
+        rollback(&[], std::slice::from_ref(&d));
+        assert!(d.join("third-party").exists());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rollback_does_not_follow_symlinks() {
+        let t = temp_dir("rollbacklink");
+        let outside = temp_dir("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("data"), "x").unwrap();
+        fs::create_dir_all(&t).unwrap();
+        std::os::unix::fs::symlink(&outside, t.join("link")).unwrap();
+        rollback(&[], &[t.join("link")]);
+        assert!(outside.join("data").exists(), "symlink target touched");
+        assert!(
+            fs::symlink_metadata(t.join("link"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "symlink itself was removed"
+        );
+        let _ = fs::remove_dir_all(&t);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn exclusive_create_never_overwrites() {
+        let t = temp_dir("exclusive");
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join("f"), "original").unwrap();
+        assert!(write_new_file(&t.join("f"), "new").is_err());
+        assert_eq!(fs::read_to_string(t.join("f")).unwrap(), "original");
         let _ = fs::remove_dir_all(&t);
     }
 
@@ -426,6 +496,22 @@ mod tests {
         // missing? actually present empty ok; test unsupported version
         val["schema_version"] = serde_json::json!(2);
         assert!(validate_manifest(&val).is_err());
+    }
+
+    #[test]
+    fn doctor_rejects_directory_in_place_of_file() {
+        let t = temp_dir("doctordir");
+        init(&t).unwrap();
+        fs::remove_file(t.join("Makefile")).unwrap();
+        fs::create_dir(t.join("Makefile")).unwrap();
+        let r = doctor(&t);
+        assert_eq!(r.code, 1, "{:?}", r.messages);
+        assert!(
+            r.messages.iter().any(|m| m.contains("Makefile")),
+            "{:?}",
+            r.messages
+        );
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]

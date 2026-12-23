@@ -51,7 +51,7 @@
     "return_address": "synthetic caller return in link register"
   },
   "return_state": {
-    "mechanism": "synthetic BX LR",
+    "mechanism": "synthetic MOV PC, LR",
     "pc_source": "synthetic link register"
   }
 }
