@@ -1605,6 +1605,61 @@ mod tests {
         assert!(has(&report, "elf.exception_vectors", Status::Fail));
     }
 
+    /// Executable ELF whose only function symbol starts before its section
+    /// and ends past it, so the ISA scan offset used to underflow.
+    fn early_symbol_elf() -> Vec<u8> {
+        let endian = Endianness::Big;
+        let mut image = vec![0u8; 0x2C8];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1;
+        image[5] = 2;
+        image[6] = 1;
+        put_u16(&mut image, 16, ET_EXEC, endian);
+        put_u16(&mut image, 18, EM_ARM, endian);
+        put_u32(&mut image, 20, 1, endian);
+        put_u32(&mut image, 24, Profile::ROM_BASE, endian);
+        put_u32(&mut image, 32, 0x200, endian);
+        put_u16(&mut image, 40, 52, endian);
+        put_u16(&mut image, 46, 40, endian);
+        put_u16(&mut image, 48, 5, endian);
+        put_u16(&mut image, 50, 4, endian);
+        let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        image[0x40..0x40 + shstr.len()].copy_from_slice(shstr);
+        image[0x70..0x77].copy_from_slice(b"\0early\0");
+        put_u32(&mut image, 0x80 + 16, 1, endian);
+        // The symbol starts 0x100 bytes before .text and is 0x200 bytes long.
+        put_u32(&mut image, 0x80 + 20, Profile::ROM_BASE - 0x100, endian);
+        put_u32(&mut image, 0x80 + 24, 0x200, endian);
+        image[0x80 + 28] = 0x12; // STT_FUNC, global
+        put_u16(&mut image, 0x80 + 30, 1, endian);
+        for word in image[0x100..0x200].chunks_exact_mut(4) {
+            word.copy_from_slice(&0xE1A0_0000u32.to_be_bytes());
+        }
+        let sections: [[u32; 10]; 5] = [
+            [0; 10],
+            [1, 1, 6, Profile::ROM_BASE, 0x100, 0x100, 0, 0, 4, 0],
+            [7, 2, 0, 0, 0x80, 32, 3, 1, 4, 16],
+            [15, 3, 0, 0, 0x70, 7, 0, 0, 1, 0],
+            [23, 3, 0, 0, 0x40, 35, 0, 0, 1, 0],
+        ];
+        for (index, fields) in sections.iter().enumerate() {
+            for (field, value) in fields.iter().enumerate() {
+                put_u32(&mut image, 0x200 + index * 40 + field * 4, *value, endian);
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn clamps_symbol_ranges_before_isa_scan() {
+        let report = validate_elf(&early_symbol_elf());
+        assert!(
+            has(&report, "elf.isa_armv3", Status::Pass),
+            "{:?}",
+            report.checks
+        );
+    }
+
     #[test]
     fn accepts_a_minimal_rom_elf() {
         let report = validate_elf(&sample_elf());
