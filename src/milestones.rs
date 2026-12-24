@@ -117,6 +117,12 @@ pub fn evaluate(
         if !seen_ids.insert(d.id.clone()) {
             return Err(format!("duplicate milestone id {}", d.id));
         }
+        if d.requires.is_empty() {
+            return Err(format!(
+                "milestone {} has empty requires; a milestone needs execution evidence",
+                d.id
+            ));
+        }
     }
     for d in defs {
         for p in &d.after {
@@ -129,6 +135,10 @@ pub fn evaluate(
         }
     }
     let observed_set: BTreeSet<&str> = observed_events.iter().map(|s| s.as_str()).collect();
+    let mut first_pos: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, e) in observed_events.iter().enumerate() {
+        first_pos.entry(e.as_str()).or_insert(i);
+    }
     let by_id: BTreeMap<&str, &MilestoneDef> = defs.iter().map(|d| (d.id.as_str(), d)).collect();
     let _ = by_id;
     let mut results_map: BTreeMap<String, MilestoneResult> = BTreeMap::new();
@@ -163,6 +173,32 @@ pub fn evaluate(
             })
             .cloned()
             .collect();
+        let mut order_violations = order_violations;
+        if !d.requires.is_empty() && missing.is_empty() {
+            let own_earliest = d
+                .requires
+                .iter()
+                .filter_map(|r| first_pos.get(r.as_str()))
+                .min()
+                .copied();
+            if let Some(own) = own_earliest {
+                for pred_id in &d.after {
+                    if let Some(pred) = by_id.get(pred_id.as_str()) {
+                        let pred_latest = pred
+                            .requires
+                            .iter()
+                            .filter_map(|r| first_pos.get(r.as_str()))
+                            .max()
+                            .copied();
+                        if let Some(pl) = pred_latest {
+                            if pl > own && !order_violations.contains(pred_id) {
+                                order_violations.push(pred_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let status = if !violated_by.is_empty()
             || (!d.requires.is_empty() && missing.is_empty() && !order_violations.is_empty())
         {
@@ -194,7 +230,7 @@ pub fn evaluate(
 
 /// Extract the ordered `event` names from Trace Event v1 JSONL evidence.
 pub fn parse_trace_events(jsonl: &str) -> Result<Vec<String>, String> {
-    crate::traces::validate_jsonl(jsonl).map_err(|e| format!("invalid trace evidence: {e}"))?;
+    crate::traces::validate_jsonl(jsonl).map_err(|_| "invalid trace evidence".to_string())?;
     let mut out = Vec::new();
     for line in jsonl.lines() {
         let v: Value =
@@ -292,26 +328,43 @@ mod tests {
     }
 
     #[test]
-    fn vacuous_milestone_follows_predecessors() {
+    fn empty_requires_is_rejected_never_reached() {
+        // R1-03: a vacuous milestone must not manufacture boot success.
+        let defs = vec![MilestoneDef::new("boot")];
+        assert!(evaluate(&defs, &evts(&[]))
+            .unwrap_err()
+            .contains("evidence"));
         let defs = vec![
             MilestoneDef::new("a").requires(&["ea"]),
             MilestoneDef::new("b").after(&["a"]),
         ];
-        let r = evaluate(&defs, &evts(&["ea"])).unwrap();
-        assert_eq!(r[1].status, MilestoneStatus::Reached);
-        let r = evaluate(&defs, &evts(&[])).unwrap();
-        assert_eq!(r[1].status, MilestoneStatus::NotReached);
+        assert!(evaluate(&defs, &evts(&["ea"])).is_err());
+    }
+
+    #[test]
+    fn reversed_event_order_is_order_violation() {
+        // R1-05: temporal order is enforced, not just set membership.
+        let r = evaluate(
+            &chain(),
+            &evts(&["os_handoff", "dram_init_done", "reset_entry"]),
+        )
+        .unwrap();
+        assert!(!is_complete(&r, "os"));
+        assert!(r.iter().any(|x| x.status == MilestoneStatus::Violated));
     }
 
     #[test]
     fn rejects_duplicate_unknown_and_cycle() {
-        let dup = vec![MilestoneDef::new("x"), MilestoneDef::new("x")];
+        let dup = vec![
+            MilestoneDef::new("x").requires(&["e"]),
+            MilestoneDef::new("x").requires(&["e"]),
+        ];
         assert!(evaluate(&dup, &[]).unwrap_err().contains("duplicate"));
-        let unknown = vec![MilestoneDef::new("x").after(&["nope"])];
+        let unknown = vec![MilestoneDef::new("x").requires(&["e"]).after(&["nope"])];
         assert!(evaluate(&unknown, &[]).unwrap_err().contains("unknown"));
         let cyc = vec![
-            MilestoneDef::new("a").after(&["b"]),
-            MilestoneDef::new("b").after(&["a"]),
+            MilestoneDef::new("a").requires(&["e"]).after(&["b"]),
+            MilestoneDef::new("b").requires(&["e"]).after(&["a"]),
         ];
         assert!(evaluate(&cyc, &[]).unwrap_err().contains("cycle"));
     }

@@ -19,7 +19,11 @@ Rules that keep the signal honest:
 ## Restore guarantee
 The target file's original bytes are rewritten after every mutation
 (success, error and timeout paths alike) and verified byte-for-byte;
-a failed restore downgrades the outcome to `ERROR`.
+a failed restore downgrades the outcome to `ERROR`, aborts the run
+(remaining definitions are reported `DEFINED` as not executed), and
+partial-write failures also go through restore+verify. The
+no-baseline entry point reports `baseline_verified: false` and can
+never produce a clean gate.
 
 ## Parallelism
 Execution is sequential by design: mutants of the same file cannot

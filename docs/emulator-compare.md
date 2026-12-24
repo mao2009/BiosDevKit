@@ -13,6 +13,11 @@ lanes) with field-level divergence candidates.
   truncated lane. Values and lane identifiers are not echoed
   (same publication-safety posture as `trace_diff`).
 
+Pairing rule: lanes are `(stream_id, cpu)`; `run_id` is not part of
+the lane key because different emulators naturally mint different
+run ids. Adapters capturing several runs must use distinct
+stream ids per run.
+
 Limits: the first divergence is a *candidate* for the first causal
 split, not proof of root cause. Screenshot comparison is not used and
 never counts as compatibility evidence. Information an emulator

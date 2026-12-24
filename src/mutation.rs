@@ -88,6 +88,9 @@ pub struct MutationOutcome {
     pub id: String,
     pub state: MutationState,
     pub detail: String,
+    /// True when byte-exact restore failed; the run aborts after this
+    /// outcome and remaining definitions are not executed.
+    pub restore_failed: bool,
 }
 
 impl MutationOutcome {
@@ -181,6 +184,7 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
             id: def.id.clone(),
             state: MutationState::Skipped,
             detail: "skipped by definition".to_string(),
+            restore_failed: false,
         };
     }
     let original = match std::fs::read(&def.target) {
@@ -190,6 +194,7 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
                 id: def.id.clone(),
                 state: MutationState::Invalid,
                 detail: format!("target unreadable: {e}"),
+                restore_failed: false,
             }
         }
     };
@@ -200,6 +205,7 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
                 id: def.id.clone(),
                 state: MutationState::Invalid,
                 detail: "target is not valid UTF-8".to_string(),
+                restore_failed: false,
             }
         }
     };
@@ -210,28 +216,32 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
                 id: def.id.clone(),
                 state: MutationState::Invalid,
                 detail: e,
+                restore_failed: false,
             }
         }
     };
+    let restore_original = |target: &Path, original: &[u8]| -> Result<(), String> {
+        std::fs::write(target, original).map_err(|e| format!("restore failed: {e}"))?;
+        let now = std::fs::read(target).map_err(|e| format!("restore check failed: {e}"))?;
+        if now == original {
+            Ok(())
+        } else {
+            Err("restored content differs from original".to_string())
+        }
+    };
     if let Err(e) = std::fs::write(&def.target, &mutated) {
+        // A partial write must not strand mutant bytes: restore + verify.
+        let restored = restore_original(&def.target, &original);
         return MutationOutcome {
             id: def.id.clone(),
             state: MutationState::Error,
             detail: format!("could not write mutant: {e}"),
+            restore_failed: restored.is_err(),
         };
     }
     let outcome = run_command_timeout(cmd, cwd, timeout);
     // Restore unconditionally and verify byte-for-byte.
-    let restore = std::fs::write(&def.target, &original)
-        .map_err(|e| format!("restore failed: {e}"))
-        .and_then(|()| std::fs::read(&def.target).map_err(|e| format!("restore check failed: {e}")))
-        .and_then(|now| {
-            if now == original {
-                Ok(())
-            } else {
-                Err("restored content differs from original".to_string())
-            }
-        });
+    let restore = restore_original(&def.target, &original);
     let (state, detail) = match outcome {
         RunOutcome::Timeout => (MutationState::Timeout, "detector timed out".to_string()),
         RunOutcome::SpawnError(e) => (MutationState::Error, e),
@@ -257,11 +267,13 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
             id: def.id.clone(),
             state,
             detail,
+            restore_failed: false,
         },
         Err(e) => MutationOutcome {
             id: def.id.clone(),
             state: MutationState::Error,
             detail: format!("{e}; original outcome: {detail}"),
+            restore_failed: true,
         },
     }
 }
@@ -271,6 +283,10 @@ pub struct MutationReport {
     pub outcomes: Vec<MutationOutcome>,
     /// True when the baseline gate failed and no mutant was executed.
     pub baseline_failed: bool,
+    /// True only when the detector was verified against the unmodified
+    /// tree in this run. The no-baseline entry point reports false and
+    /// can never produce a clean gate.
+    pub baseline_verified: bool,
 }
 
 impl MutationReport {
@@ -295,7 +311,7 @@ impl MutationReport {
     /// Clean gate: at least one mutant executed, every non-skipped
     /// mutant Detected, and nothing Invalid/Error/Timeout/Survived.
     pub fn is_clean_gate(&self) -> bool {
-        if self.baseline_failed {
+        if self.baseline_failed || !self.baseline_verified {
             return false;
         }
         let executed_ok = self.count(MutationState::Detected) > 0;
@@ -310,6 +326,7 @@ impl MutationReport {
         json!({
             "schema": "biosdevkit-mutation-report-v1",
             "baseline_failed": self.baseline_failed,
+            "baseline_verified": self.baseline_verified,
             "defined": self.defined(),
             "counts": {
                 "DETECTED": self.count(MutationState::Detected),
@@ -329,6 +346,31 @@ impl MutationReport {
 /// Run all mutations sequentially. Mutations sharing a target file are
 /// serialized by construction (each is applied, run and restored in
 /// turn), so state leakage between mutants is impossible.
+fn run_all(
+    defs: &[MutationDef],
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> Vec<MutationOutcome> {
+    let mut outcomes = Vec::new();
+    let mut aborted = false;
+    for def in defs {
+        if aborted {
+            outcomes.push(MutationOutcome {
+                id: def.id.clone(),
+                state: MutationState::Defined,
+                detail: "not executed: prior restore failed".to_string(),
+                restore_failed: false,
+            });
+            continue;
+        }
+        let o = run_one(def, cmd, cwd, timeout);
+        aborted = o.restore_failed;
+        outcomes.push(o);
+    }
+    outcomes
+}
+
 pub fn run_mutations_with_baseline(
     defs: &[MutationDef],
     cmd: &[String],
@@ -343,14 +385,17 @@ pub fn run_mutations_with_baseline(
                     id: d.id.clone(),
                     state: MutationState::Defined,
                     detail: "not executed: baseline failed".to_string(),
+                    restore_failed: false,
                 })
                 .collect(),
             baseline_failed: true,
+            baseline_verified: false,
         };
     }
     MutationReport {
-        outcomes: defs.iter().map(|d| run_one(d, cmd, cwd, timeout)).collect(),
+        outcomes: run_all(defs, cmd, cwd, timeout),
         baseline_failed: false,
+        baseline_verified: true,
     }
 }
 
@@ -361,8 +406,9 @@ pub fn run_mutations(
     timeout: Duration,
 ) -> MutationReport {
     MutationReport {
-        outcomes: defs.iter().map(|d| run_one(d, cmd, cwd, timeout)).collect(),
+        outcomes: run_all(defs, cmd, cwd, timeout),
         baseline_failed: false,
+        baseline_verified: false,
     }
 }
 
@@ -414,7 +460,8 @@ mod tests {
         let r2 = run_mutations(&[det], &sh("exit 1"), &cwd, Duration::from_secs(5));
         assert_eq!(r2.outcomes[0].state, MutationState::Detected);
         assert_eq!(fs::read_to_string(&target).unwrap(), "hello AA world");
-        assert!(r2.is_clean_gate());
+        // no-baseline entry point can never claim a clean gate (R1-08)
+        assert!(!r2.is_clean_gate());
         let _ = fs::remove_dir_all(&dir);
     }
 

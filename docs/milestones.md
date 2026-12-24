@@ -6,7 +6,10 @@ Trace Event v1 via `parse_trace_events`). A log line claiming success
 is not evidence and can never satisfy a milestone.
 
 Precedence: forbidden event observed > ordering violation (evidence
-present but a predecessor not reached) > `NOT_REACHED`.
+present but a predecessor not reached, or predecessor evidence
+observed *after* this milestone's evidence) > `NOT_REACHED`.
+Definitions with empty `requires` are rejected: a milestone with no
+evidence requirement can never manufacture a pass.
 `is_complete` is true only when the terminal milestone is reached.
 
 Adapters supply concrete ids. Example 3DO adapter data (not core):

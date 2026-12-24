@@ -56,8 +56,14 @@ impl GlyphLayout {
         if self.glyph_count == 0 {
             return Err("glyph_count must be nonzero".into());
         }
+        if self.packed_row_bytes() > u64::from(u32::MAX) {
+            return Err("packed row bytes overflow u32".into());
+        }
         if let Some(s) = self.row_stride_bytes {
-            if s > 0 && s < self.packed_row_bytes() {
+            if s == 0 {
+                return Err("row_stride_bytes must be nonzero when set".into());
+            }
+            if u64::from(s) < self.packed_row_bytes() {
                 return Err(format!(
                     "row_stride_bytes {s} smaller than packed row {}",
                     self.packed_row_bytes()
@@ -66,18 +72,19 @@ impl GlyphLayout {
         }
         Ok(())
     }
-    pub fn packed_row_bytes(&self) -> u32 {
-        (self.glyph_width_px * self.bits_per_pixel).div_ceil(8)
+    pub fn packed_row_bytes(&self) -> u64 {
+        (u64::from(self.glyph_width_px) * u64::from(self.bits_per_pixel)).div_ceil(8)
     }
-    pub fn row_stride(&self) -> u32 {
+    pub fn row_stride(&self) -> u64 {
         match self.row_stride_bytes {
-            Some(s) if s > 0 => s,
+            Some(s) if s > 0 => u64::from(s),
             _ => self.packed_row_bytes(),
         }
     }
     pub fn glyph_stride_bytes(&self) -> Result<u64, String> {
-        Some(u64::from(self.row_stride()))
-            .and_then(|s| s.checked_mul(u64::from(self.glyph_height_px)))
+        self.validate()?;
+        self.row_stride()
+            .checked_mul(u64::from(self.glyph_height_px))
             .ok_or_else(|| "glyph stride overflow".to_string())
     }
     pub fn glyph_offset(&self, index: u32) -> Result<u64, String> {
@@ -191,7 +198,7 @@ pub fn pack_row(pixels: &[u16], layout: &GlyphLayout) -> Result<Vec<u8>, String>
 
 pub fn unpack_row(bytes: &[u8], layout: &GlyphLayout) -> Result<Vec<u16>, String> {
     layout.validate()?;
-    if (bytes.len() as u32) < layout.packed_row_bytes() {
+    if (bytes.len() as u64) < layout.packed_row_bytes() {
         return Err("row bytes shorter than packed row".into());
     }
     let mask: u16 = ((1u32 << layout.bits_per_pixel) - 1) as u16;
@@ -296,7 +303,7 @@ mod tests {
             let max = ((1u32 << bpp) - 1) as u16;
             let pixels: Vec<u16> = (0..16).map(|i| (i as u16) & max).collect();
             let bytes = pack_row(&pixels, &l).unwrap();
-            assert_eq!(bytes.len() as u32, l.packed_row_bytes());
+            assert_eq!(bytes.len() as u64, l.packed_row_bytes());
             assert_eq!(
                 unpack_row(&bytes, &l).unwrap(),
                 pixels,
@@ -317,6 +324,22 @@ mod tests {
         let bytes = pack_row(&[1u16; 16], &l4).unwrap();
         assert_eq!(bytes.len(), 16);
         assert!(bytes[8..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn huge_width_rejected_not_wrapped() {
+        let mut l = layout(8, BitOrder::MsbFirst);
+        // Reviewer case: u32 multiplication would wrap (0x2000_0000*8);
+        // u64 math must stay exact and checked paths must Err on overflow.
+        l.glyph_width_px = 0x2000_0000;
+        l.glyph_height_px = u32::MAX;
+        l.glyph_count = 256;
+        assert_eq!(l.packed_row_bytes(), 0x2000_0000);
+        assert!(l.validate().is_ok());
+        assert!(l.rom_size().is_err());
+        let mut z = layout(1, BitOrder::MsbFirst);
+        z.row_stride_bytes = Some(0);
+        assert!(z.validate().is_err());
     }
 
     #[test]

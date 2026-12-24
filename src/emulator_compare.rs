@@ -30,7 +30,8 @@ impl Default for ComparePolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirstDivergence {
-    /// Index into the sorted union of lane keys (same convention as
+    /// Index into the sorted union of lane keys (stream_id, cpu);
+    /// same convention as
     /// `trace_diff`); raw run/stream/cpu ids are not echoed.
     pub lane_index: usize,
     /// Index within the filtered lane sequence.
@@ -72,7 +73,7 @@ impl EmulatorCompareReport {
     }
 }
 
-type LaneKey = (String, String, String);
+type LaneKey = (String, String);
 
 fn public_kind(v: &Value) -> Option<String> {
     match v.get("event").and_then(|x| x.as_str()) {
@@ -90,7 +91,19 @@ fn is_nondeterministic(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
+fn safe_key(k: &str) -> String {
+    if !k.is_empty()
+        && k.len() <= 64
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        k.to_string()
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+fn differing_fields(a: &Value, b: &Value, include_nondet_marker: bool) -> Vec<String> {
     let mut out = Vec::new();
     if a.get("event") != b.get("event") {
         out.push("event".to_string());
@@ -107,16 +120,21 @@ fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
     let (ra, rb) = (regs(a, "registers"), regs(b, "registers"));
     let mut reg_keys: BTreeSet<String> = ra.union(&rb).cloned().collect();
     reg_keys.retain(|k| a["registers"].get(k) != b["registers"].get(k));
-    out.extend(reg_keys.iter().map(|k| format!("registers.{k}")));
+    out.extend(
+        reg_keys
+            .iter()
+            .map(|k| format!("registers.{}", safe_key(k))),
+    );
     let (da, db) = (regs(a, "details"), regs(b, "details"));
     let mut det_keys: BTreeSet<String> = da.union(&db).cloned().collect();
     det_keys.retain(|k| {
         let (x, y) = (a["details"].get(k), b["details"].get(k));
-        // the nondeterminism marker itself is policy metadata, not data
-        k != "nondeterministic" && x != y
+        // the nondeterminism marker is policy metadata only when the
+        // policy ignores nondeterministic events (R1-09)
+        (include_nondet_marker || k != "nondeterministic") && x != y
     });
     if let Some(k) = det_keys.iter().next() {
-        out.push(format!("details.{k}"));
+        out.push(format!("details.{}", safe_key(k)));
     }
     out
 }
@@ -159,8 +177,11 @@ pub fn compare(
                 continue;
             }
             let v: Value = serde_json::from_str(line).expect("validated above");
+            // Pairing rule (R1-06): lanes are (stream_id, cpu).
+            // run_id differs naturally between emulator captures and is
+            // not part of the lane key; adapters that capture multiple
+            // runs must give them distinct stream_ids.
             let key = (
-                v["run_id"].as_str().unwrap_or("").to_string(),
                 v["stream_id"].as_str().unwrap_or("").to_string(),
                 v["cpu"].as_str().unwrap_or("").to_string(),
             );
@@ -201,7 +222,7 @@ pub fn compare(
         let n = lf.len().min(rf.len());
         for i in 0..n {
             report.compared_events += 1;
-            let fields = differing_fields(&lf[i], &rf[i]);
+            let fields = differing_fields(&lf[i], &rf[i], !policy.ignore_nondeterministic);
             if !fields.is_empty() {
                 report.first = Some(FirstDivergence {
                     lane_index,
@@ -319,6 +340,16 @@ mod tests {
         assert_eq!(d.differing_fields, vec!["<missing>".to_string()]);
         assert_eq!(d.expected_kind.as_deref(), Some("interrupt"));
         assert_eq!(d.actual_kind, None);
+    }
+
+    #[test]
+    fn differing_run_ids_still_pair_by_stream_and_cpu() {
+        // R1-06: cross-emulator captures carry different run_ids.
+        let a = join(&[ev(1, "bios_call", ",\"address\":\"0x10\"")]);
+        let b = a.replace("\"r1\"", "\"other-emu-run\"");
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        assert!(r.identical(), "{r:?}");
+        assert_eq!(r.compared_events, 1);
     }
 
     #[test]

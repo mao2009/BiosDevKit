@@ -60,6 +60,8 @@ pub enum ViolationKind {
     LoadWrongMedia,
     ContextLostOnWarmReset,
     ContextLostOnPowerCycle,
+    ContextDoubleConsume,
+    ContextUnknownConsume,
 }
 
 impl ViolationKind {
@@ -69,6 +71,8 @@ impl ViolationKind {
             ViolationKind::LoadWrongMedia => "LOAD_WRONG_MEDIA",
             ViolationKind::ContextLostOnWarmReset => "CONTEXT_LOST_ON_WARM_RESET",
             ViolationKind::ContextLostOnPowerCycle => "CONTEXT_LOST_ON_POWER_CYCLE",
+            ViolationKind::ContextDoubleConsume => "CONTEXT_DOUBLE_CONSUME",
+            ViolationKind::ContextUnknownConsume => "CONTEXT_UNKNOWN_CONSUME",
         }
     }
 }
@@ -112,11 +116,10 @@ impl PersistenceReport {
     }
 }
 
-const NVRAM: &str = "nvram";
-fn media_key(m: &Option<String>, current: &Option<String>) -> String {
+fn media_key(m: &Option<String>) -> String {
     match m {
-        Some(s) => s.clone(),
-        None => current.clone().unwrap_or_else(|| NVRAM.to_string()),
+        Some(s) => format!("disc:{s}"),
+        None => "nvram".to_string(),
     }
 }
 
@@ -129,6 +132,7 @@ enum LostCause {
 pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> PersistenceReport {
     let mut saves: BTreeSet<String> = BTreeSet::new();
     let mut contexts: BTreeSet<String> = BTreeSet::new();
+    let mut consumed_ids: BTreeSet<String> = BTreeSet::new();
     let mut lost: BTreeMap<String, LostCause> = BTreeMap::new();
     let mut current_media: Option<String> = None;
     let mut violations = Vec::new();
@@ -147,10 +151,10 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
         match ev {
             PersistEvent::Save { media } => {
                 saves_observed += 1;
-                saves.insert(media_key(media, &current_media));
+                saves.insert(media_key(media));
             }
             PersistEvent::Load { media } => {
-                let key = media_key(media, &current_media);
+                let key = media_key(media);
                 if saves.contains(&key) {
                     loads_ok += 1;
                 } else if contract.save_bound_to_media && !saves.is_empty() {
@@ -174,11 +178,13 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
             }
             PersistEvent::ContextSet { id } => {
                 lost.remove(id);
+                consumed_ids.remove(id);
                 contexts.insert(id.clone());
             }
             PersistEvent::ContextConsumed { id } => {
                 if contexts.remove(id) {
                     lost.remove(id);
+                    consumed_ids.insert(id.clone());
                 } else if let Some(cause) = lost.remove(id) {
                     let kind = match cause {
                         LostCause::WarmReset => ViolationKind::ContextLostOnWarmReset,
@@ -189,8 +195,20 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                         kind,
                         detail: format!("context '{id}' consumed after it was cleared"),
                     });
+                } else if consumed_ids.contains(id) {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::ContextDoubleConsume,
+                        detail: format!("context '{id}' consumed more than once"),
+                    });
+                } else {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::ContextUnknownConsume,
+                        detail: format!("context '{id}' consumed but never set"),
+                    });
+                    consumed_ids.insert(id.clone());
                 }
-                // Unknown context: no contract statement; not a violation.
             }
             PersistEvent::WarmReset => {
                 if !contract.context_survives_warm_reset {
@@ -207,9 +225,10 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 current_media = None;
             }
             PersistEvent::StateDiscarded => {
+                // `lost` and `consumed_ids` intentionally survive: an
+                // already-incurred loss must not be washed out (R1-04).
                 saves.clear();
                 contexts.clear();
-                lost.clear();
             }
         }
     }
@@ -329,6 +348,51 @@ mod tests {
         let r = evaluate(&PersistContract::default(), &ev2);
         assert_eq!(r.violations[0].kind, ViolationKind::LoadWrongMedia);
         assert_eq!(r.final_media.as_deref(), Some("disc-b"));
+    }
+
+    #[test]
+    fn double_and_unknown_consume_are_violations() {
+        let seq = vec![ctx("x"), use_ctx("x"), use_ctx("x")];
+        let r = evaluate(&PersistContract::default(), &seq);
+        assert_eq!(
+            r.violations.last().unwrap().kind,
+            ViolationKind::ContextDoubleConsume
+        );
+        let r = evaluate(&PersistContract::default(), &[use_ctx("never")]);
+        assert_eq!(r.violations[0].kind, ViolationKind::ContextUnknownConsume);
+    }
+
+    #[test]
+    fn discard_does_not_wash_out_context_loss() {
+        let c = PersistContract {
+            context_survives_warm_reset: false,
+            ..Default::default()
+        };
+        let r = evaluate(
+            &c,
+            &[
+                ctx("x"),
+                PersistEvent::WarmReset,
+                PersistEvent::StateDiscarded,
+                use_ctx("x"),
+            ],
+        );
+        assert_eq!(r.violations[0].kind, ViolationKind::ContextLostOnWarmReset);
+    }
+
+    #[test]
+    fn none_media_is_always_internal_nvram() {
+        // R1-07: save under None is NVRAM even with a disc inserted.
+        let seq = vec![
+            PersistEvent::DiscSwap {
+                media: "disc-a".into(),
+            },
+            save(None),
+            PersistEvent::PowerCycle,
+            load(None),
+        ];
+        let r = evaluate(&PersistContract::default(), &seq);
+        assert!(r.is_compliant(), "{r:?}");
     }
 
     #[test]
