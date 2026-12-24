@@ -206,6 +206,11 @@ impl Predicate {
     }
 }
 
+/// Legacy kind-only evaluation. Wraps each name in a `TypedEvent` with
+/// an empty `run_id`, so session provenance is lost: evidence from
+/// different runs can satisfy independent milestones here. Compatibility
+/// API only; strict completion uses `evaluate_typed` together with
+/// `MilestoneReport::overall_complete`.
 pub fn evaluate(
     defs: &[MilestoneDef],
     observed_events: &[String],
@@ -251,9 +256,10 @@ impl MilestoneReport {
             && self.evidence_sufficient()
             && self.single_session()
     }
-    /// Required milestones must all belong to one session: at most one
+    /// Strict completion requires typed session provenance: one
     /// non-empty effective `run_id` across the whole report. Empty legacy
-    /// IDs are compatible with any session.
+    /// IDs are compatible with any session but cannot satisfy the strict
+    /// session gate on their own.
     fn single_session(&self) -> bool {
         let mut run: Option<&str> = None;
         for r in &self.results {
@@ -264,7 +270,7 @@ impl MilestoneReport {
                 run = Some(id);
             }
         }
-        true
+        run.is_some()
     }
     pub fn to_json(&self, terminal_id: &str) -> Value {
         json!({
@@ -273,6 +279,7 @@ impl MilestoneReport {
             "required_all_reached": self.required_all_reached(),
             "contract_compliant": self.contract_compliant(),
             "evidence_sufficient": self.evidence_sufficient(),
+            "single_session": self.single_session(),
             "overall_complete": self.overall_complete(terminal_id),
             "results": self.results.iter().map(|r| json!({
                 "id": r.id, "status": r.status.as_str(), "witness": r.witness,
@@ -517,6 +524,9 @@ pub fn parse_typed_events(jsonl: &str) -> Result<Vec<TypedEvent>, String> {
     Ok(out)
 }
 
+/// Parse Trace Event v1 JSONL into event kind names only; `run_id` and
+/// all other provenance are discarded. Compatibility API only: use
+/// `parse_typed_events` when session integrity is required.
 pub fn parse_trace_events(jsonl: &str) -> Result<Vec<String>, String> {
     crate::traces::validate_jsonl(jsonl).map_err(|_| "invalid trace evidence".to_string())?;
     let mut out = Vec::new();
@@ -533,8 +543,11 @@ pub fn parse_trace_events(jsonl: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Boot is complete only when the terminal milestone is Reached from
-/// evidence. Log text alone can never make this true.
+/// Legacy compatibility check: true when the terminal milestone is
+/// Reached from evidence. Log text alone can never make this true.
+/// It does not enforce session integrity (legacy `evaluate` strips
+/// provenance) and is not the strict completion gate; use
+/// `evaluate_typed` + `MilestoneReport::overall_complete` instead.
 pub fn is_complete(results: &[MilestoneResult], terminal_id: &str) -> bool {
     results
         .iter()
@@ -708,8 +721,8 @@ mod tests {
         let r = evaluate_typed(&defs, &[TypedEvent::kind_only("e")]).unwrap();
         assert_eq!(r.results[0].status, MilestoneStatus::Reached);
         assert_eq!(r.results[1].status, MilestoneStatus::Violated);
-        // With a second occurrence the chain completes.
-        let ev = vec![TypedEvent::kind_only("e"), TypedEvent::kind_only("e")];
+        // With a second occurrence the chain completes (typed provenance).
+        let ev = vec![typed("e", "run-1"), typed("e", "run-1")];
         let r = evaluate_typed(&defs, &ev).unwrap();
         assert!(r.overall_complete("b"));
         // Explicit reuse allows sharing the single event.
@@ -840,10 +853,15 @@ mod tests {
         )
         .unwrap();
         assert!(r.overall_complete("c"), "{r:?}");
-        // All-empty legacy events remain compatible.
+        // All-empty legacy events remain mutually compatible, but lack
+        // the typed session provenance required by strict completion.
         let r =
             evaluate_typed(&defs, &[typed("ea", ""), typed("eb", ""), typed("ec", "")]).unwrap();
-        assert!(r.overall_complete("c"), "{r:?}");
+        assert!(r
+            .results
+            .iter()
+            .all(|x| x.status == MilestoneStatus::Reached));
+        assert!(!r.overall_complete("c"), "{r:?}");
     }
 
     #[test]
@@ -927,6 +945,79 @@ mod tests {
         let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "run-1")]).unwrap();
         assert!(r.overall_complete("t"), "{r:?}");
         let r = evaluate_typed(&defs, &[typed("ea", ""), typed("et", "")]).unwrap();
+        assert!(r
+            .results
+            .iter()
+            .all(|x| x.status == MilestoneStatus::Reached));
+        assert!(!r.overall_complete("t"), "{r:?}");
+    }
+
+    #[test]
+    fn r5_legacy_api_has_no_session_integrity_and_is_not_strict_gate() {
+        // R5-01: parse_trace_events/evaluate/is_complete retain legacy
+        // compatibility behavior (no session check), while the typed
+        // pipeline rejects the same cross-run evidence.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["bios_call"]),
+            MilestoneDef::new("t").requires(&["bios_return"]),
+        ];
+        let jsonl = "{\"schema_version\":1,\"sequence\":1,\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{},\"run_id\":\"run-alpha\",\"stream_id\":\"s\"}\n\
+{\"schema_version\":1,\"sequence\":2,\"cpu\":\"arm60\",\"event\":\"bios_return\",\"registers\":{},\"run_id\":\"run-beta\",\"stream_id\":\"s\"}";
+        let legacy = evaluate(&defs, &parse_trace_events(jsonl).unwrap()).unwrap();
+        assert!(is_complete(&legacy, "t"));
+        let report = evaluate_typed(&defs, &parse_typed_events(jsonl).unwrap()).unwrap();
+        assert!(!report.overall_complete("t"), "{report:?}");
+        assert_eq!(report.to_json("t")["single_session"], false);
+    }
+
+    #[test]
+    fn r5_strict_completion_requires_typed_provenance() {
+        // R5-01: all-empty run_ids cannot satisfy the strict session gate
+        // even when every milestone is Reached.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("t").requires(&["et"]),
+        ];
+        let r = evaluate_typed(
+            &defs,
+            &[TypedEvent::kind_only("ea"), TypedEvent::kind_only("et")],
+        )
+        .unwrap();
+        assert!(r.required_all_reached());
+        assert!(r.terminal_reached("t"));
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], false);
+        // One consistent non-empty session satisfies the strict gate.
+        let r = evaluate_typed(&defs, &[typed("ea", "s1"), typed("et", "s1")]).unwrap();
         assert!(r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], true);
+    }
+
+    #[test]
+    fn r5_mixed_sessions_json_diagnostic_is_privacy_safe_and_additive() {
+        // R5-04: independent milestones from mixed runs leave every
+        // other JSON flag true; expose one boolean diagnostic without
+        // leaking raw run IDs or identifiers.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("t").requires(&["et"]),
+        ];
+        let r =
+            evaluate_typed(&defs, &[typed("ea", "run-alpha"), typed("et", "run-beta")]).unwrap();
+        let json = r.to_json("t");
+        assert_eq!(json["terminal_reached"], true);
+        assert_eq!(json["required_all_reached"], true);
+        assert_eq!(json["contract_compliant"], true);
+        assert_eq!(json["evidence_sufficient"], true);
+        assert_eq!(json["single_session"], false);
+        assert_eq!(json["overall_complete"], false);
+        assert_eq!(json["results"].as_array().unwrap().len(), 2);
+        assert!(json["results"][0].get("witness").is_some());
+        assert!(json["results"][0].get("observed").is_some());
+        assert!(json["results"][0].get("missing").is_some());
+        assert!(json["results"][0].get("violated_by").is_some());
+        assert!(json["results"][0].get("order_violations").is_some());
+        let text = json.to_string();
+        assert!(!text.contains("run-alpha") && !text.contains("run-beta"));
     }
 }

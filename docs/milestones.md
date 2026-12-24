@@ -10,7 +10,8 @@ present but a predecessor not reached, or predecessor evidence
 observed *after* this milestone's evidence) > `NOT_REACHED`.
 Definitions with empty `requires` are rejected: a milestone with no
 evidence requirement can never manufacture a pass.
-`is_complete` is true only when the terminal milestone is reached.
+`is_complete` (legacy API) is true only when the terminal milestone is
+reached; it has no session-integrity check (see Round 5).
 
 Adapters supply concrete ids. Example 3DO adapter data (not core):
 `reset_entry -> dram_init -> os_handoff`, warm-resume milestones
@@ -58,3 +59,26 @@ and `overall_complete`. Empty contracts are rejected.
 - **API note**: `MilestoneResult::session_run_id` is a new public field; external
   struct literals and exhaustive destructuring patterns must account for it
   (or use `..` in patterns).
+
+## Round 5 notes (R5-01/R5-04)
+
+- **Strict completion gate**: `MilestoneReport::overall_complete` (with
+  `evaluate_typed` / `parse_typed_events`) now requires one **non-empty**
+  effective `run_id` across all required milestones, in addition to the
+  existing reach/compliance/evidence checks. All-empty legacy `run_id`s
+  remain mutually compatible for witness assignment, but cannot by
+  themselves satisfy the strict completion gate; Trace Event v1 requires
+  a non-empty `run_id`.
+- **Legacy session-integrity limitation**: `parse_trace_events` extracts
+  event names only and `evaluate` wraps them in empty-`run_id` typed
+  events, so `evaluate` + `is_complete` (and `summary_json`) cannot detect
+  cross-run evidence aggregation. These functions remain intact for
+  compatibility; they are **not** strict success gates. Use
+  `parse_typed_events` + `evaluate_typed` + `overall_complete` for any
+  completion decision requiring session integrity.
+- **JSON diagnostic**: `MilestoneReport::to_json` (`biosdevkit-milestones-v2`)
+  adds an additive boolean `single_session`, false when required
+  milestones resolve to differing `run_id`s or to no typed session
+  provenance. This explains an `overall_complete: false` report whose
+  other flags are all true without emitting raw `run_id`s or other
+  identifiers; existing v2 keys are unchanged.
