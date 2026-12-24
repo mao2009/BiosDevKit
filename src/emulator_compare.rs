@@ -336,10 +336,31 @@ mod tests {
         assert!(r.identical());
         assert_eq!(r.skipped_ignored, 1);
         let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
-        let d = r.first.unwrap();
+        let json = serde_json::to_string(&r.to_json()).unwrap();
+        let d = r.first.as_ref().unwrap();
         assert_eq!(d.differing_fields, vec!["<missing>".to_string()]);
         assert_eq!(d.expected_kind.as_deref(), Some("interrupt"));
         assert_eq!(d.actual_kind, None);
+    }
+
+    #[test]
+    fn untrusted_register_keys_are_redacted() {
+        // RE-04/R1-10: private-looking keys must not leak into reports.
+        let a = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"/private/game.cue\":\"1\"}",
+        )]);
+        let b = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"/private/game.cue\":\"2\"}",
+        )]);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        let json = serde_json::to_string(&r.to_json()).unwrap();
+        let d = r.first.as_ref().unwrap();
+        assert_eq!(d.differing_fields, vec!["registers.<redacted>".to_string()]);
+        assert!(!json.contains("/private"));
     }
 
     #[test]

@@ -95,7 +95,7 @@ pub struct MutationOutcome {
 
 impl MutationOutcome {
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "state": self.state.as_str(), "detail": self.detail})
+        json!({"id": self.id, "state": self.state.as_str(), "detail": self.detail, "restore_failed": self.restore_failed})
     }
 }
 
@@ -235,7 +235,10 @@ fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> 
         return MutationOutcome {
             id: def.id.clone(),
             state: MutationState::Error,
-            detail: format!("could not write mutant: {e}"),
+            detail: match &restored {
+                Ok(()) => format!("could not write mutant: {e}"),
+                Err(re) => format!("could not write mutant: {e}; restore also failed: {re}"),
+            },
             restore_failed: restored.is_err(),
         };
     }
@@ -531,6 +534,29 @@ mod tests {
         assert_eq!(r.outcomes[0].state, MutationState::Defined);
         assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_restores_and_aborts_run() {
+        // RE-04 failure injection: target file read-only so both the
+        // mutant write and any restore write fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tmpdir("readonly");
+            let target = dir.join("src.txt");
+            fs::write(&target, "AA").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+            let d1 = MutationDef::new("w1", target.clone(), "AA", "Z");
+            let d2 = MutationDef::new("w2", target.clone(), "AA", "Y");
+            let r = run_mutations(&[d1, d2], &sh("exit 1"), &dir, Duration::from_secs(5));
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(r.outcomes[0].state, MutationState::Error);
+            assert!(r.outcomes[0].restore_failed);
+            assert_eq!(r.outcomes[1].state, MutationState::Defined);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
