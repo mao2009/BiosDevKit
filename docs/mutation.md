@@ -49,9 +49,16 @@ prints the JSON report; exit 0 only on a clean-gate DETECTED.
   `LAUNCH_FAILURE`, `ABNORMAL_EXIT`, `INSUFFICIENT_EVIDENCE`.
 - **Process groups (unix)**: detectors run in their own process group;
   timeouts kill the group, residual descendants after exit are detected
-  via /proc|ps scans, killed, and reported `ABNORMAL_EXIT`. Windows:
-  direct-child kill only (no Job Object without new dependencies) —
-  documented limitation.
+  via /proc|ps scans, killed, and reported `ABNORMAL_EXIT`. If the
+  residual scan itself cannot run (spawn/exit failure), the outcome is
+  fail-closed `ABNORMAL_EXIT` ("residual inspection failed"), never a
+  silent "no residual" (R3-06). Windows: direct-child kill only (no Job
+  Object without new dependencies) — **no process-tree or residual
+  guarantee on Windows**; strict quality there rests on the direct
+  child only (R3-07).
+- **No-op mutations are `Invalid`** (R3-05): `find == replace`, or a
+  mutation that does not change the target bytes, is rejected before
+  the detector runs.
 - **Isolation**: `run_mutations_strict` copies the work tree per
   mutation (symlinks abort as isolation violations), runs the detector
   there, and discards the copy; the original tree is never mutated by
@@ -59,12 +66,19 @@ prints the JSON report; exit 0 only on a clean-gate DETECTED.
   a detector writing absolute paths outside the copy is outside this
   guarantee. Direct in-place mode is opt-in (`run_mutations_strict_direct`,
   journal file `.bdk-mutation-journal`; a leftover journal blocks runs).
+- **Exit/evidence consistency (R3-04)**: strict `survived` evidence
+  with a nonzero detector exit is contradictory and classified
+  `Error`, never trusted as `Survived`. `detected`/`syntax_error`/
+  `uncaught_exception` evidence requires exit 0 or an expected
+  detector code (existing wrapper contract).
 - **Gate**: requires strict mode, verified baseline, >=1 definition,
   unique ids, definitions==outcomes 1-1, every outcome DETECTED with
   verified evidence, no restore/isolation failures.
 - Wrappers must scrub `BDK_*` environment variables before invoking
   code under test; evidence secrets inherit to descendants otherwise
-  (CR2-MUT-03). Run ids include a random component.
+  (CR2-MUT-03). Run ids include a random component; on non-unix the
+  nonce fallback is a pid/nanos/counter hash and is **predictable** —
+  it is not a strong evidence guarantee (R3-12).
 - Direct-strict reports cannot pass `is_clean_gate` (isolated mode is
   required); hand-built reports are not trusted — use
   `validate_against(defs)` for runner-produced reports.

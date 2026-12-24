@@ -120,6 +120,9 @@ pub fn apply_mutation(text: &str, def: &MutationDef) -> Result<String, String> {
     if def.find.is_empty() {
         return Err("empty find pattern".to_string());
     }
+    if def.find == def.replace {
+        return Err("find and replace must differ (no-op mutation)".to_string());
+    }
     let count = text.matches(&def.find).count();
     match count {
         1 => Ok(text.replacen(&def.find, &def.replace, 1)),
@@ -135,6 +138,9 @@ pub enum RunOutcome {
     Timeout,
     SpawnError(String),
     ResidualProcesses,
+    /// Residual-descendant inspection itself failed (R3-06): absence
+    /// of residual processes could not be established. Fail-closed.
+    ResidualInspectionFailed(String),
 }
 
 /// Legacy timeout runner (compat semantics; delegates to env-aware one).
@@ -196,8 +202,7 @@ fn kill_grouped(pid: u32, child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
-fn group_alive(pid: u32) -> bool {
-    #[cfg(unix)]
+fn group_alive(pid: u32) -> Result<bool, String> {
     {
         // /proc scan (Linux): pgrp is field 5 of /proc/<pid>/stat.
         if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -213,31 +218,28 @@ fn group_alive(pid: u32) -> bool {
                         let fields: Vec<&str> = rest.split_whitespace().collect();
                         // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
                         if fields.len() > 2 && fields[2] == pid.to_string() {
-                            return true;
+                            return Ok(true);
                         }
                     }
                 }
             }
-            return false;
+            return Ok(false);
         }
-        // Fallback (macOS): ps pgid column.
-        Command::new("ps")
+        // Fallback (macOS): ps pgid column. Any failure here is an
+        // inspection failure (Err), never a silent "no residual".
+        let out = Command::new("ps")
             .args(["-eo", "pgid="])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.trim() == pid.to_string())
-            })
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
+            .map_err(|e| format!("ps spawn failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("ps exited with {}", out.status));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == pid.to_string()))
     }
 }
 
@@ -279,12 +281,16 @@ pub fn run_command_timeout_env(
         match child.try_wait() {
             Ok(Some(status)) => {
                 #[cfg(unix)]
-                let residual = group_alive(pid);
-                #[cfg(not(unix))]
-                let residual = false;
-                if residual {
-                    kill_grouped(pid, &mut child);
-                    return RunOutcome::ResidualProcesses;
+                match group_alive(pid) {
+                    Ok(true) => {
+                        kill_grouped(pid, &mut child);
+                        return RunOutcome::ResidualProcesses;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        kill_grouped(pid, &mut child);
+                        return RunOutcome::ResidualInspectionFailed(e);
+                    }
                 }
                 #[cfg(unix)]
                 {
@@ -377,6 +383,15 @@ fn run_one(
         Ok(m) => m,
         Err(e) => return oc(&def.id, MutationState::Invalid, e, false, false),
     };
+    if mutated == original_text {
+        return oc(
+            &def.id,
+            MutationState::Invalid,
+            "mutation would not change target bytes".into(),
+            false,
+            false,
+        );
+    }
     let restore_original = |target: &Path, orig: &[u8]| -> Result<(), String> {
         std::fs::write(target, orig).map_err(|e| format!("restore failed: {e}"))?;
         let now = std::fs::read(target).map_err(|e| format!("restore check failed: {e}"))?;
@@ -463,6 +478,11 @@ fn classify(
             "detector left residual descendant processes".into(),
             false,
         ),
+        RunOutcome::ResidualInspectionFailed(e) => (
+            MutationState::AbnormalExit,
+            format!("residual inspection failed: {e}"),
+            false,
+        ),
         RunOutcome::ExitCode(_) => match mode {
             EvidenceMode::ExitCodeCompat => match outcome {
                 RunOutcome::ExitCode(0) => (
@@ -510,11 +530,27 @@ fn classify(
                                     "strict evidence: detected".into(),
                                     true,
                                 ),
-                                "survived" => (
-                                    MutationState::Survived,
-                                    "strict evidence: survived".into(),
-                                    true,
-                                ),
+                                "survived" => {
+                                    // R3-04: survived evidence contradicts a
+                                    // nonzero detector exit (expected detection
+                                    // code or not) - never trust it as Survived.
+                                    if let RunOutcome::ExitCode(c) = outcome {
+                                        if *c != 0 {
+                                            return (
+                                                MutationState::Error,
+                                                format!(
+                                                    "survived evidence but detector exited {c}"
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    (
+                                        MutationState::Survived,
+                                        "strict evidence: survived".into(),
+                                        true,
+                                    )
+                                }
                                 "syntax_error" => (
                                     MutationState::SyntaxError,
                                     "strict evidence: syntax error".into(),
@@ -1599,6 +1635,52 @@ mod tests {
             Duration::from_secs(10),
         );
         assert_eq!(r.outcomes[0].state, MutationState::Detected, "{r:?}");
+        assert!(!r.is_clean_gate());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_mutation_is_invalid() {
+        // R3-05: find==replace can never be a real mutation.
+        let def = MutationDef::new("noop", "f", "AA", "AA");
+        assert!(apply_mutation("AA", &def).unwrap_err().contains("differ"));
+        let dir = tmpdir("noop");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        let def = MutationDef::new("noop", "src.txt", "AA", "AA");
+        let r = run_mutations(&[def], &sh("exit 1"), &dir, Duration::from_secs(5));
+        assert_eq!(r.outcomes[0].state, MutationState::Invalid, "{r:?}");
+        assert_eq!(fs::read_to_string(dir.join("src.txt")).unwrap(), "AA");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn residual_inspection_failure_is_fail_closed() {
+        // R3-06: inspection failure must not classify as Detected.
+        let def = MutationDef::new("m1", "f", "a", "b");
+        let (state, _, ev) = classify(
+            &RunOutcome::ResidualInspectionFailed("ps exited with exit status: 1".into()),
+            &def,
+            EvidenceMode::StrictEvidence,
+            "run",
+            &[],
+        );
+        assert_eq!(state, MutationState::AbnormalExit);
+        assert!(!ev);
+    }
+
+    #[test]
+    fn survived_evidence_with_nonzero_exit_is_error() {
+        // R3-04: 'survived' evidence + expected detection exit code (1)
+        // is contradictory; must not be trusted as Survived.
+        let dir = tmpdir("survcontra");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        let def = MutationDef::new("m1", PathBuf::from("src.txt"), "AA", "Z");
+        let py = "import json,os,sys\nmid=os.environ['BDK_MUTATION_ID']\nev={'schema_version':1,'run_id':os.environ['BDK_RUN_ID'],'mutation_id':mid,'detector_id':'detector','target_sha256':os.environ['BDK_TARGET_SHA256'],'verdict':'survived','completed':True}\nopen(os.environ['BDK_EVIDENCE_PATH'],'w').write(json.dumps(ev))\nsys.exit(0 if mid=='baseline' else 1)\n";
+        let wp = dir.join("ws.py");
+        fs::write(&wp, py).unwrap();
+        let cmd = vec!["python3".into(), wp.to_string_lossy().into_owned()];
+        let r = run_mutations_strict(&[def], &cmd, &dir, Duration::from_secs(10));
+        assert_eq!(r.outcomes[0].state, MutationState::Error, "{r:?}");
         assert!(!r.is_clean_gate());
         let _ = fs::remove_dir_all(&dir);
     }

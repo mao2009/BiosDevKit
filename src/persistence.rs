@@ -113,10 +113,14 @@ pub struct Violation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistVerdict {
-    /// At least one data load matched its save exactly, no violations.
+    /// At least one data load matched its save exactly on generation,
+    /// size and a full 64-hex SHA-256 digest, no violations (R3-08).
     DataVerified,
     /// Event order compliant, but no real-data evidence (CR-BDK-03).
     EventContractCompliant,
+    /// No evidence events at all: neither compliance nor success can
+    /// be claimed (R3-09). `is_compliant()` may still be true.
+    InsufficientEvidence,
     NonCompliant,
 }
 
@@ -125,6 +129,7 @@ impl PersistVerdict {
         match self {
             PersistVerdict::DataVerified => "DATA_VERIFIED",
             PersistVerdict::EventContractCompliant => "EVENT_CONTRACT_COMPLIANT",
+            PersistVerdict::InsufficientEvidence => "INSUFFICIENT_EVIDENCE",
             PersistVerdict::NonCompliant => "NON_COMPLIANT",
         }
     }
@@ -153,6 +158,8 @@ impl PersistenceReport {
             PersistVerdict::NonCompliant
         } else if self.loads_data_ok > 0 {
             PersistVerdict::DataVerified
+        } else if !self.has_evidence() {
+            PersistVerdict::InsufficientEvidence
         } else {
             PersistVerdict::EventContractCompliant
         }
@@ -192,11 +199,17 @@ impl PersistenceReport {
     }
 }
 
-/// Accepts truncated hex digests (>= 8 hex chars) for fixture-scale
-/// evidence; production callers should supply full SHA-256 (64 hex)
-/// for collision resistance (R2-04).
+/// Shape check for data-event ingestion (>= 8 hex chars). Short
+/// digests may still be *matched* as events, but see
+/// `full_sha256_digest`: they can never produce `DATA_VERIFIED`.
 fn valid_digest(d: &str) -> bool {
     d.len() >= 8 && d.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Full SHA-256 digest: exactly 64 hex chars (R3-08). Required for
+/// `DATA_VERIFIED`; comparison is case-insensitive (lowercased).
+fn full_sha256_digest(d: &str) -> bool {
+    d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn media_key(m: &Option<String>) -> String {
@@ -358,7 +371,12 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                             bad = true;
                         }
                         if !bad {
-                            loads_data_ok += 1;
+                            // R3-08: only a full SHA-256 on both sides
+                            // counts as data-verified. A matching short
+                            // digest is an observed load, not verification.
+                            if full_sha256_digest(dg) && full_sha256_digest(digest) {
+                                loads_data_ok += 1;
+                            }
                             loads_ok += 1;
                         }
                     }
@@ -612,6 +630,29 @@ mod tests {
         let r = evaluate(&PersistContract::default(), &[]);
         assert!(r.is_compliant());
         assert!(!r.has_evidence());
+        // R3-09: no evidence is its own verdict, not a success.
+        assert_eq!(r.verdict(), PersistVerdict::InsufficientEvidence);
+    }
+
+    /// Expand an 8-char fixture digest to a full 64-hex digest (R3-08).
+    fn d64(s: &str) -> String {
+        s.repeat(8)
+    }
+
+    #[test]
+    fn short_digest_match_is_not_data_verified() {
+        // R3-08: matching truncated digests observe a load but must
+        // never yield DATA_VERIFIED.
+        let r = evaluate(
+            &PersistContract::default(),
+            &[
+                save_data(None, 3, 64, "ab123456"),
+                load_data(None, 3, 64, "AB123456"),
+            ],
+        );
+        assert!(r.violations.is_empty(), "{r:?}");
+        assert_eq!(r.loads_data_ok, 0);
+        assert_eq!(r.verdict(), PersistVerdict::EventContractCompliant);
     }
 
     fn save_data(media: Option<&str>, gen: u64, size: usize, digest: &str) -> PersistEvent {
@@ -641,8 +682,8 @@ mod tests {
         let ok = evaluate(
             &c,
             &[
-                save_data(None, 3, 64, "ab123456"),
-                load_data(None, 3, 64, "AB123456"),
+                save_data(None, 3, 64, &d64("ab123456")),
+                load_data(None, 3, 64, &d64("AB123456")),
             ],
         );
         assert_eq!(ok.verdict(), PersistVerdict::DataVerified, "{ok:?}");

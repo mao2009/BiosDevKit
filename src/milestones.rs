@@ -349,6 +349,20 @@ pub fn evaluate_typed(
                 None
             }
         };
+        // R3-10: session integrity along the after-chain. When both
+        // the predecessor witness and a candidate carry a run_id,
+        // they must agree; evidence from different runs is never
+        // implicitly combined into one boot completion. Empty run_id
+        // (legacy kind-only events) imposes no constraint. Sequence
+        // values are never compared across lanes.
+        let pred_run: Option<String> = min_idx.and_then(|m| {
+            let r = &events[m].run_id;
+            if r.is_empty() {
+                None
+            } else {
+                Some(r.clone())
+            }
+        });
         let witness = events
             .iter()
             .enumerate()
@@ -360,6 +374,9 @@ pub fn evaluate_typed(
                         *idx > m
                     }
                 })) && (d.allow_event_reuse || !used.contains(idx))
+                    && pred_run
+                        .as_ref()
+                        .is_none_or(|r| ev.run_id.is_empty() || &ev.run_id == r)
                     && preds.iter().all(|p| p.matches(ev))
             })
             .map(|(idx, _)| idx);
@@ -691,6 +708,39 @@ mod tests {
         let defs = vec![MilestoneDef::new("m").requires(&["a", "b"])];
         let r = evaluate(&defs, &evts(&["a", "b"])).unwrap();
         assert_eq!(r[0].status, MilestoneStatus::NotReached);
+    }
+
+    #[test]
+    fn cross_run_evidence_is_not_combined() {
+        // R3-10: predecessor in run-1, successor only in run-2 must
+        // not combine into a boot completion.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["e1"]),
+            MilestoneDef::new("t").requires(&["e2"]).after(&["a"]),
+        ];
+        let mut e1 = TypedEvent::kind_only("e1");
+        e1.run_id = "run-1".into();
+        let mut e2 = TypedEvent::kind_only("e2");
+        e2.run_id = "run-2".into();
+        let r = evaluate_typed(&defs, &[e1.clone(), e2]).unwrap();
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.results[1].status, MilestoneStatus::Violated);
+        // Same run on both sides completes lawfully.
+        let mut e2 = TypedEvent::kind_only("e2");
+        e2.run_id = "run-1".into();
+        let r = evaluate_typed(&defs, &[e1, e2]).unwrap();
+        assert!(r.overall_complete("t"), "{r:?}");
+    }
+
+    #[test]
+    fn definitions_may_be_listed_out_of_order() {
+        // R3-11: topological order, not declaration order, governs.
+        let defs = vec![
+            MilestoneDef::new("t").requires(&["e2"]).after(&["a"]),
+            MilestoneDef::new("a").requires(&["e1"]),
+        ];
+        let r = evaluate(&defs, &evts(&["e1", "e2"])).unwrap();
+        assert!(r.iter().all(|x| x.status == MilestoneStatus::Reached));
     }
 
     #[test]

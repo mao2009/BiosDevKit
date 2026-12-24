@@ -26,3 +26,15 @@ later occurrences are searched, so repeated events are handled.
 `MilestoneReport` separates `terminal_reached`,
 `required_all_reached`, `contract_compliant`, `evidence_sufficient`
 and `overall_complete`. Empty contracts are rejected.
+
+## Round 3 notes (R3-10/R3-11)
+
+- **Session integrity**: along an `after` chain, a witness whose
+  `run_id` is non-empty must share the predecessor witness's
+  `run_id`; evidence from different runs is never implicitly
+  combined (empty `run_id` = legacy kind-only events, unconstrained).
+  Sequence values are not compared across lanes (stream/cpu).
+- **Assignment**: witnesses are assigned greedily in topological
+  definition order (declaration order does not matter). This is not
+  a global optimum solver; a lawful assignment it misses is a
+  false negative, never a false completion.
