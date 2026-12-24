@@ -1,0 +1,14 @@
+# Boot milestones (`biosdevkit::milestones`)
+
+A milestone is `REACHED` only when its required events are present in
+execution evidence (an event sequence, typically extracted from
+Trace Event v1 via `parse_trace_events`). A log line claiming success
+is not evidence and can never satisfy a milestone.
+
+Precedence: forbidden event observed > ordering violation (evidence
+present but a predecessor not reached) > `NOT_REACHED`.
+`is_complete` is true only when the terminal milestone is reached.
+
+Adapters supply concrete ids. Example 3DO adapter data (not core):
+`reset_entry -> dram_init -> os_handoff`, warm-resume milestones
+guarded by the one-shot context contract in `persistence`.

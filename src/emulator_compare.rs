@@ -1,0 +1,335 @@
+//! Cross-emulator comparison over normalized Trace Event v1 lanes.
+//!
+//! Extends `trace_diff` (sanitized first-difference) with field-level
+//! divergence *candidates*: which fields first differ (event kind,
+//! address, `registers.<k>`, `details.<k>`), after removing events the
+//! caller declares nondeterministic or ignorable. No emulator-specific
+//! output format enters this module: adapters (Opera, 5DO, ...) emit
+//! Trace Event v1 via `trace_ingest`, this code compares lanes.
+//!
+//! Honest limits: the first divergence is a candidate for the first
+//! causal split, not proof of root cause; screenshot equality is not
+//! used here and is never treated as full compatibility evidence.
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparePolicy {
+    pub ignore_nondeterministic: bool,
+    pub ignored_kinds: Vec<String>,
+}
+
+impl Default for ComparePolicy {
+    fn default() -> Self {
+        Self {
+            ignore_nondeterministic: true,
+            ignored_kinds: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstDivergence {
+    /// Index into the sorted union of lane keys (same convention as
+    /// `trace_diff`); raw run/stream/cpu ids are not echoed.
+    pub lane_index: usize,
+    /// Index within the filtered lane sequence.
+    pub event_index: usize,
+    pub differing_fields: Vec<String>,
+    pub expected_kind: Option<String>,
+    pub actual_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmulatorCompareReport {
+    pub first: Option<FirstDivergence>,
+    pub compared_events: usize,
+    pub skipped_nondeterministic: usize,
+    pub skipped_ignored: usize,
+    pub lanes_compared: usize,
+}
+
+impl EmulatorCompareReport {
+    pub fn identical(&self) -> bool {
+        self.first.is_none()
+    }
+    pub fn to_json(&self) -> Value {
+        json!({
+            "schema": "biosdevkit-emulator-compare-v1",
+            "identical": self.identical(),
+            "compared_events": self.compared_events,
+            "skipped_nondeterministic": self.skipped_nondeterministic,
+            "skipped_ignored": self.skipped_ignored,
+            "lanes_compared": self.lanes_compared,
+            "first_divergence": self.first.as_ref().map(|d| json!({
+                "lane_index": d.lane_index,
+                "event_index": d.event_index,
+                "differing_fields": d.differing_fields,
+                "expected_kind": d.expected_kind,
+                "actual_kind": d.actual_kind,
+            })),
+        })
+    }
+}
+
+type LaneKey = (String, String, String);
+
+fn public_kind(v: &Value) -> Option<String> {
+    match v.get("event").and_then(|x| x.as_str()) {
+        Some(k @ ("bios_call" | "bios_return" | "interrupt" | "memory_write" | "device_event")) => {
+            Some(k.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn is_nondeterministic(v: &Value) -> bool {
+    v.get("details")
+        .and_then(|d| d.get("nondeterministic"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+}
+
+fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if a.get("event") != b.get("event") {
+        out.push("event".to_string());
+    }
+    if a.get("address") != b.get("address") {
+        out.push("address".to_string());
+    }
+    let regs = |v: &Value, key: &str| -> BTreeSet<String> {
+        v.get(key)
+            .and_then(|x| x.as_object())
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let (ra, rb) = (regs(a, "registers"), regs(b, "registers"));
+    let mut reg_keys: BTreeSet<String> = ra.union(&rb).cloned().collect();
+    reg_keys.retain(|k| a["registers"].get(k) != b["registers"].get(k));
+    out.extend(reg_keys.iter().map(|k| format!("registers.{k}")));
+    let (da, db) = (regs(a, "details"), regs(b, "details"));
+    let mut det_keys: BTreeSet<String> = da.union(&db).cloned().collect();
+    det_keys.retain(|k| {
+        let (x, y) = (a["details"].get(k), b["details"].get(k));
+        // the nondeterminism marker itself is policy metadata, not data
+        k != "nondeterministic" && x != y
+    });
+    if let Some(k) = det_keys.iter().next() {
+        out.push(format!("details.{k}"));
+    }
+    out
+}
+
+fn filtered(
+    events: &[Value],
+    policy: &ComparePolicy,
+    skipped_nondet: &mut usize,
+    skipped_ignored: &mut usize,
+) -> Vec<Value> {
+    let ignored: BTreeSet<&str> = policy.ignored_kinds.iter().map(|s| s.as_str()).collect();
+    let mut out = Vec::new();
+    for v in events {
+        let kind = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+        if policy.ignore_nondeterministic && is_nondeterministic(v) {
+            *skipped_nondet += 1;
+            continue;
+        }
+        if ignored.contains(kind) {
+            *skipped_ignored += 1;
+            continue;
+        }
+        out.push(v.clone());
+    }
+    out
+}
+
+pub fn compare(
+    expected: &str,
+    actual: &str,
+    policy: &ComparePolicy,
+) -> Result<EmulatorCompareReport, String> {
+    crate::traces::validate_jsonl(expected)
+        .map_err(|_| "invalid expected trace input".to_string())?;
+    crate::traces::validate_jsonl(actual).map_err(|_| "invalid actual trace input".to_string())?;
+    let build = |input: &str| -> BTreeMap<LaneKey, Vec<Value>> {
+        let mut m: BTreeMap<LaneKey, Vec<Value>> = BTreeMap::new();
+        for line in input.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(line).expect("validated above");
+            let key = (
+                v["run_id"].as_str().unwrap_or("").to_string(),
+                v["stream_id"].as_str().unwrap_or("").to_string(),
+                v["cpu"].as_str().unwrap_or("").to_string(),
+            );
+            m.entry(key).or_default().push(v);
+        }
+        m
+    };
+    let left = build(expected);
+    let right = build(actual);
+    let mut lane_keys: Vec<LaneKey> = left.keys().chain(right.keys()).cloned().collect();
+    lane_keys.sort();
+    lane_keys.dedup();
+    let mut report = EmulatorCompareReport {
+        first: None,
+        compared_events: 0,
+        skipped_nondeterministic: 0,
+        skipped_ignored: 0,
+        lanes_compared: lane_keys.len(),
+    };
+    for (lane_index, key) in lane_keys.iter().enumerate() {
+        let empty: Vec<Value> = Vec::new();
+        let (le, re) = (
+            left.get(key).unwrap_or(&empty),
+            right.get(key).unwrap_or(&empty),
+        );
+        let lf = filtered(
+            le,
+            policy,
+            &mut report.skipped_nondeterministic,
+            &mut report.skipped_ignored,
+        );
+        let rf = filtered(
+            re,
+            policy,
+            &mut report.skipped_nondeterministic,
+            &mut report.skipped_ignored,
+        );
+        let n = lf.len().min(rf.len());
+        for i in 0..n {
+            report.compared_events += 1;
+            let fields = differing_fields(&lf[i], &rf[i]);
+            if !fields.is_empty() {
+                report.first = Some(FirstDivergence {
+                    lane_index,
+                    event_index: i,
+                    differing_fields: fields,
+                    expected_kind: public_kind(&lf[i]),
+                    actual_kind: public_kind(&rf[i]),
+                });
+                return Ok(report);
+            }
+        }
+        if lf.len() != rf.len() {
+            let (ek, ak) = if lf.len() > rf.len() {
+                (public_kind(&lf[n]), None)
+            } else {
+                (None, public_kind(&rf[n]))
+            };
+            report.first = Some(FirstDivergence {
+                lane_index,
+                event_index: n,
+                differing_fields: vec!["<missing>".to_string()],
+                expected_kind: ek,
+                actual_kind: ak,
+            });
+            return Ok(report);
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(seq: u64, kind: &str, extra: &str) -> String {
+        format!(
+            "{{\"schema_version\":1,\"sequence\":{seq},\"run_id\":\"r1\",\"stream_id\":\"s\",\"cpu\":\"arm60\",\"event\":\"{kind}\",\"registers\":{{}}{extra}}}"
+        )
+    }
+    fn join(v: &[String]) -> String {
+        v.join("\n")
+    }
+
+    #[test]
+    fn identical_traces_have_no_divergence() {
+        let t = join(&[
+            ev(1, "bios_call", ",\"address\":\"0x1000\""),
+            ev(2, "memory_write", ",\"address\":\"0x2000\""),
+        ]);
+        let r = compare(&t, &t, &ComparePolicy::default()).unwrap();
+        assert!(r.identical());
+        assert_eq!(r.compared_events, 2);
+    }
+
+    #[test]
+    fn register_difference_is_named() {
+        let a = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"r0\":\"1\",\"r1\":\"5\"}",
+        )]);
+        let b = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"r0\":\"1\",\"r1\":\"6\"}",
+        )]);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        let d = r.first.expect("divergence");
+        assert_eq!(d.differing_fields, vec!["registers.r1".to_string()]);
+        assert_eq!(d.event_index, 0);
+    }
+
+    #[test]
+    fn nondeterministic_events_are_separated_by_policy() {
+        let a = join(&[
+            ev(
+                1,
+                "device_event",
+                ",\"details\":{\"nondeterministic\":true,\"v\":1}",
+            ),
+            ev(2, "bios_call", ""),
+        ]);
+        let b = join(&[
+            ev(
+                1,
+                "device_event",
+                ",\"details\":{\"nondeterministic\":true,\"v\":2}",
+            ),
+            ev(2, "bios_call", ""),
+        ]);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        assert!(r.identical());
+        assert_eq!(r.skipped_nondeterministic, 2);
+        let strict = ComparePolicy {
+            ignore_nondeterministic: false,
+            ignored_kinds: vec![],
+        };
+        let r = compare(&a, &b, &strict).unwrap();
+        assert!(r.first.is_some());
+    }
+
+    #[test]
+    fn missing_tail_and_ignored_kind() {
+        let a = join(&[ev(1, "bios_call", ""), ev(2, "interrupt", "")]);
+        let b = join(&[ev(1, "bios_call", "")]);
+        let policy = ComparePolicy {
+            ignore_nondeterministic: true,
+            ignored_kinds: vec!["interrupt".into()],
+        };
+        let r = compare(&a, &b, &policy).unwrap();
+        assert!(r.identical());
+        assert_eq!(r.skipped_ignored, 1);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        let d = r.first.unwrap();
+        assert_eq!(d.differing_fields, vec!["<missing>".to_string()]);
+        assert_eq!(d.expected_kind.as_deref(), Some("interrupt"));
+        assert_eq!(d.actual_kind, None);
+    }
+
+    #[test]
+    fn address_difference_named_and_invalid_rejected() {
+        let a = join(&[ev(1, "memory_write", ",\"address\":\"0x10\"")]);
+        let b = join(&[ev(1, "memory_write", ",\"address\":\"0x20\"")]);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        assert_eq!(
+            r.first.unwrap().differing_fields,
+            vec!["address".to_string()]
+        );
+        assert!(compare("junk", &b, &ComparePolicy::default()).is_err());
+    }
+}
