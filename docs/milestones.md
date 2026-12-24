@@ -1,9 +1,11 @@
 # Boot milestones (`biosdevkit::milestones`)
 
 A milestone is `REACHED` only when its required events are present in
-execution evidence (an event sequence, typically extracted from
-Trace Event v1 via `parse_trace_events`). A log line claiming success
-is not evidence and can never satisfy a milestone.
+execution evidence (a typed event sequence, typically extracted from
+Trace Event v1 via `parse_typed_events` when session integrity is required).
+The legacy `parse_trace_events` helper drops provenance and is not suitable
+for strict completion. A log line claiming success is not evidence and can
+never satisfy a milestone.
 
 Precedence: forbidden event observed > ordering violation (evidence
 present but a predecessor not reached, or predecessor evidence
