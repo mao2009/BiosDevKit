@@ -26,3 +26,12 @@ usize conversions are checked. `duplicate_glyph_groups()` groups by
 exact bytes in O(n log n) (no O(n^2) scan); legacy
 `find_duplicate_glyphs()` derives capped pairs
 (`MAX_DUPLICATE_PAIRS`) from the groups.
+
+## Round 3 (R3-01/R3-02)
+
+`validate()` also enforces the whole-ROM contract with checked
+arithmetic: `base_offset + glyph_count * glyph_stride <=
+MAX_ROM_BYTES` (previously only `rom_size()`/`glyph_offset()`
+checked it). `find_duplicate_glyphs_report()` returns
+`(pairs, truncated)` so cap truncation is observable; the legacy
+`find_duplicate_glyphs()` keeps its signature and drops the flag.

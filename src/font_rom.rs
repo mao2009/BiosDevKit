@@ -87,6 +87,21 @@ impl GlyphLayout {
         if self.glyph_stride_bytes_ceil_exceeds() {
             return Err("glyph size exceeds limit".into());
         }
+        // R3-01: whole-ROM contract belongs in validate() itself, so
+        // every entry point (pack/unpack/offset/rom_size) rejects the
+        // same layouts. Checked math on the raw stride (calling
+        // glyph_stride_bytes() here would recurse into validate()).
+        let stride = self
+            .row_stride()
+            .checked_mul(u64::from(self.glyph_height_px))
+            .ok_or("glyph stride overflow")?;
+        let total = u64::from(self.glyph_count)
+            .checked_mul(stride)
+            .and_then(|body| self.base_offset.checked_add(body))
+            .ok_or("rom size overflow")?;
+        if total > MAX_ROM_BYTES {
+            return Err(format!("rom size {total} exceeds limit {MAX_ROM_BYTES}"));
+        }
         if self.packed_row_bytes() > u64::from(u32::MAX) {
             return Err("packed row bytes overflow u32".into());
         }
@@ -298,19 +313,33 @@ pub fn duplicate_glyph_groups(glyphs: &[Vec<u8>]) -> Vec<Vec<usize>> {
 /// Pairs of duplicated glyphs, derived from `duplicate_glyph_groups`.
 /// Capped at `MAX_DUPLICATE_PAIRS` entries in deterministic order so
 /// pathological inputs (all glyphs identical) cannot explode output.
+/// Prefer `find_duplicate_glyphs_report` when truncation matters:
+/// this legacy wrapper silently drops pairs beyond the cap (R3-02).
 pub fn find_duplicate_glyphs(glyphs: &[Vec<u8>]) -> Vec<(usize, usize)> {
+    find_duplicate_glyphs_capped(glyphs, MAX_DUPLICATE_PAIRS).0
+}
+
+/// Like `find_duplicate_glyphs`, but also reports whether the pair
+/// list was truncated at the cap (R3-02).
+pub fn find_duplicate_glyphs_report(glyphs: &[Vec<u8>]) -> (Vec<(usize, usize)>, bool) {
+    find_duplicate_glyphs_capped(glyphs, MAX_DUPLICATE_PAIRS)
+}
+
+fn find_duplicate_glyphs_capped(glyphs: &[Vec<u8>], cap: usize) -> (Vec<(usize, usize)>, bool) {
     let mut pairs = Vec::new();
+    let mut truncated = false;
     'outer: for group in duplicate_glyph_groups(glyphs) {
         for a in 0..group.len() {
             for b in (a + 1)..group.len() {
-                pairs.push((group[a], group[b]));
-                if pairs.len() >= MAX_DUPLICATE_PAIRS {
+                if pairs.len() >= cap {
+                    truncated = true;
                     break 'outer;
                 }
+                pairs.push((group[a], group[b]));
             }
         }
     }
-    pairs
+    (pairs, truncated)
 }
 
 #[cfg(test)]
@@ -428,6 +457,24 @@ mod tests {
         l3.glyph_height_px = 100_000; // glyph stride 200_000 < 16MiB ok; make rom huge:
         l3.glyph_count = MAX_GLYPHS;
         assert!(l3.rom_size().unwrap_err().contains("exceeds limit"));
+        // R3-01: validate() itself enforces the whole-ROM contract
+        // (base + count*stride <= MAX_ROM_BYTES), not just rom_size().
+        assert!(l3.validate().unwrap_err().contains("rom size"));
+        let mut l4 = layout(8, BitOrder::MsbFirst);
+        l4.base_offset = u64::MAX - 8;
+        assert!(l4.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_pairs_report_truncation() {
+        // R3-02: truncation must be observable, not silent.
+        let same = vec![vec![7u8; 4]; 5];
+        let (pairs, truncated) = find_duplicate_glyphs_capped(&same, 3);
+        assert_eq!(pairs.len(), 3);
+        assert!(truncated);
+        let (pairs, truncated) = find_duplicate_glyphs_report(&same);
+        assert_eq!(pairs.len(), 10);
+        assert!(!truncated);
     }
 
     #[test]

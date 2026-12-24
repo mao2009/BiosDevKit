@@ -37,3 +37,12 @@ filter on input-side `nondeterministic` flags; filtering requires an
 explicit trusted `ComparePolicy` opt-in and is counted/reported.
 A lane mixing multiple `run_id`s is rejected (no silent session
 mixing); lanes pair by `(stream_id, cpu)`.
+
+## Round 3: public-report key allowlist (R3-03)
+
+Differing-field names in public reports echo only allowlisted
+standard names: registers `sp/lr/pc/fp/ip/cpsr/spsr/sr`, single
+lowercase letters, `r<0-99>`, `d<0-7>`, `a<0-7>`; details
+`nondeterministic` only. All other keys become `<redacted>` — a
+charset check alone cannot keep identifier-shaped keys (game,
+file or title slugs) out of published reports.

@@ -117,12 +117,32 @@ fn is_nondeterministic(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn safe_key(k: &str) -> String {
-    if !k.is_empty()
-        && k.len() <= 64
-        && k.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
+/// Public-report key policy (R3-03): a charset check alone cannot
+/// stop identifier-shaped keys (game/title/file slugs are
+/// alphanumeric+`-_`). Only allowlisted standard field names are
+/// echoed; everything else becomes `<redacted>`.
+fn safe_register_key(k: &str) -> String {
+    const NAMED: &[&str] = &["sp", "lr", "pc", "fp", "ip", "cpsr", "spsr", "sr"];
+    let digits = |s: &str, pred: &dyn Fn(char) -> bool| !s.is_empty() && s.chars().all(pred);
+    let ok = NAMED.contains(&k)
+        || k.len() == 1 && k.chars().all(|c| c.is_ascii_lowercase())
+        || k.strip_prefix('r')
+            .is_some_and(|d| digits(d, &|c: char| c.is_ascii_digit()) && d.len() <= 2)
+        || k.strip_prefix('d')
+            .is_some_and(|d| digits(d, &|c: char| ('0'..='7').contains(&c)) && d.len() == 1)
+        || k.strip_prefix('a')
+            .is_some_and(|d| digits(d, &|c: char| ('0'..='7').contains(&c)) && d.len() == 1);
+    if ok {
+        k.to_string()
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+fn safe_detail_key(k: &str) -> String {
+    // Only the module-standard nondeterminism marker is echoed;
+    // adapter-defined detail keys are never trusted into reports.
+    if k == "nondeterministic" {
         k.to_string()
     } else {
         "<redacted>".to_string()
@@ -146,11 +166,11 @@ fn differing_fields(a: &Value, b: &Value, include_nondet_marker: bool) -> Vec<St
     let (ra, rb) = (regs(a, "registers"), regs(b, "registers"));
     let mut reg_keys: BTreeSet<String> = ra.union(&rb).cloned().collect();
     reg_keys.retain(|k| a["registers"].get(k) != b["registers"].get(k));
-    out.extend(
-        reg_keys
-            .iter()
-            .map(|k| format!("registers.{}", safe_key(k))),
-    );
+    let reg_fields: BTreeSet<String> = reg_keys
+        .iter()
+        .map(|k| format!("registers.{}", safe_register_key(k)))
+        .collect();
+    out.extend(reg_fields);
     let (da, db) = (regs(a, "details"), regs(b, "details"));
     let mut det_keys: BTreeSet<String> = da.union(&db).cloned().collect();
     det_keys.retain(|k| {
@@ -159,9 +179,12 @@ fn differing_fields(a: &Value, b: &Value, include_nondet_marker: bool) -> Vec<St
         // policy ignores nondeterministic events (R1-09)
         (include_nondet_marker || k != "nondeterministic") && x != y
     });
-    for k in det_keys.iter().take(8) {
-        out.push(format!("details.{}", safe_key(k)));
-    }
+    let det_fields: BTreeSet<String> = det_keys
+        .iter()
+        .take(8)
+        .map(|k| format!("details.{}", safe_detail_key(k)))
+        .collect();
+    out.extend(det_fields);
     out
 }
 
@@ -417,6 +440,39 @@ mod tests {
         let d = r.first.as_ref().unwrap();
         assert_eq!(d.differing_fields, vec!["registers.<redacted>".to_string()]);
         assert!(!json.contains("/private"));
+    }
+
+    #[test]
+    fn identifier_shaped_keys_are_redacted() {
+        // R3-03: alphanumeric+dash slugs pass a charset check but must
+        // still never reach a public report.
+        let a = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"zelda-save-slot-1\":\"1\"},\"details\":{\"secretgame_title\":\"x\"}",
+        )]);
+        let b = join(&[ev(
+            1,
+            "bios_call",
+            ",\"registers\":{\"zelda-save-slot-1\":\"2\"},\"details\":{\"secretgame_title\":\"y\"}",
+        )]);
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        let json = serde_json::to_string(&r.to_json()).unwrap();
+        assert!(!json.contains("zelda"), "{json}");
+        assert!(!json.contains("secretgame"), "{json}");
+        let d = r.first.unwrap();
+        assert!(
+            d.differing_fields
+                .contains(&"registers.<redacted>".to_string()),
+            "{:?}",
+            d.differing_fields
+        );
+        assert!(
+            d.differing_fields
+                .contains(&"details.<redacted>".to_string()),
+            "{:?}",
+            d.differing_fields
+        );
     }
 
     #[test]

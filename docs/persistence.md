@@ -31,3 +31,14 @@ read-back match), `EVENT_CONTRACT_COMPLIANT` (order only),
 matrix is defined in code and table-tested. `to_public_json()` is the
 publication-safe report: media/context identifiers appear only as
 `sha256:<16hex>` digests.
+
+## Round 3 (R3-08/R3-09)
+
+`DATA_VERIFIED` requires an exact generation/size match **and** a
+full 64-hex SHA-256 digest on both save and load (case-insensitive
+compare). A matching truncated digest (>= 8 hex, still ingested as
+a shape-valid event) counts as an observed load only — it never
+produces `DATA_VERIFIED`. With no evidence events at all the
+verdict is `INSUFFICIENT_EVIDENCE` (distinct from both
+`EVENT_CONTRACT_COMPLIANT` with evidence and `DATA_VERIFIED`);
+`is_compliant()` remains the separate no-violations notion.
