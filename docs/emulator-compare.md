@@ -26,3 +26,14 @@ register/memory lanes simply produce fewer lanes.
 
 CLI: `biosdevkit compare-traces EXPECTED.jsonl ACTUAL.jsonl`
 (JSON report; exit 1 on divergence, 2 on invalid input).
+
+## Round 2 verdicts (CR-BDK-01/02)
+
+Verdicts are now `IDENTICAL`, `IDENTICAL_UNDER_POLICY`, `DIVERGED`,
+`INSUFFICIENT_EVIDENCE` (plus `INVALID_INPUT` errors). Zero compared
+events, everything filtered, or a lane present on only one side is
+`INSUFFICIENT_EVIDENCE`, never success. The default policy does *not*
+filter on input-side `nondeterministic` flags; filtering requires an
+explicit trusted `ComparePolicy` opt-in and is counted/reported.
+A lane mixing multiple `run_id`s is rejected (no silent session
+mixing); lanes pair by `(stream_id, cpu)`.

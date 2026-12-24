@@ -24,6 +24,25 @@ pub enum PersistEvent {
     DiscSwap {
         media: String,
     },
+    /// Data-bearing save (CR-BDK-03). `success=false` records a failed
+    /// operation and stores nothing.
+    SaveData {
+        media: Option<String>,
+        id: String,
+        generation: u64,
+        size: usize,
+        digest: String,
+        success: bool,
+    },
+    /// Data-bearing load with read-back digest/size evidence.
+    LoadData {
+        media: Option<String>,
+        id: String,
+        generation: u64,
+        size: usize,
+        digest: String,
+        success: bool,
+    },
     ContextSet {
         id: String,
     },
@@ -62,6 +81,10 @@ pub enum ViolationKind {
     ContextLostOnPowerCycle,
     ContextDoubleConsume,
     ContextUnknownConsume,
+    DataDigestMismatch,
+    DataGenerationMismatch,
+    DataSizeMismatch,
+    OperationFailed,
 }
 
 impl ViolationKind {
@@ -73,6 +96,10 @@ impl ViolationKind {
             ViolationKind::ContextLostOnPowerCycle => "CONTEXT_LOST_ON_POWER_CYCLE",
             ViolationKind::ContextDoubleConsume => "CONTEXT_DOUBLE_CONSUME",
             ViolationKind::ContextUnknownConsume => "CONTEXT_UNKNOWN_CONSUME",
+            ViolationKind::DataDigestMismatch => "DATA_DIGEST_MISMATCH",
+            ViolationKind::DataGenerationMismatch => "DATA_GENERATION_MISMATCH",
+            ViolationKind::DataSizeMismatch => "DATA_SIZE_MISMATCH",
+            ViolationKind::OperationFailed => "OPERATION_FAILED",
         }
     }
 }
@@ -84,12 +111,37 @@ pub struct Violation {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistVerdict {
+    /// At least one data load matched its save exactly, no violations.
+    DataVerified,
+    /// Event order compliant, but no real-data evidence (CR-BDK-03).
+    EventContractCompliant,
+    NonCompliant,
+}
+
+impl PersistVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PersistVerdict::DataVerified => "DATA_VERIFIED",
+            PersistVerdict::EventContractCompliant => "EVENT_CONTRACT_COMPLIANT",
+            PersistVerdict::NonCompliant => "NON_COMPLIANT",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistenceReport {
     pub violations: Vec<Violation>,
     pub saves_observed: usize,
     pub loads_ok: usize,
+    pub loads_data_ok: usize,
     pub final_media: Option<String>,
+}
+
+fn anon_id(raw: &str) -> String {
+    let digest = crate::mutation::sha256_hex(raw.as_bytes());
+    format!("sha256:{}", &digest[..16])
 }
 
 impl PersistenceReport {
@@ -99,11 +151,39 @@ impl PersistenceReport {
         self.violations.is_empty()
     }
     pub fn has_evidence(&self) -> bool {
-        self.saves_observed > 0 || self.loads_ok > 0
+        self.saves_observed > 0 || self.loads_ok > 0 || self.loads_data_ok > 0
+    }
+    pub fn verdict(&self) -> PersistVerdict {
+        if !self.violations.is_empty() {
+            PersistVerdict::NonCompliant
+        } else if self.loads_data_ok > 0 {
+            PersistVerdict::DataVerified
+        } else {
+            PersistVerdict::EventContractCompliant
+        }
+    }
+    /// Publication-safe report (CR-BDK-05): no raw media ids, context
+    /// ids, file names or details. Identifiers are one-way digests.
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "schema": "biosdevkit-persistence-public-v1",
+            "verdict": self.verdict().as_str(),
+            "compliant": self.is_compliant(),
+            "has_evidence": self.has_evidence(),
+            "saves_observed": self.saves_observed,
+            "loads_ok": self.loads_ok,
+            "loads_data_ok": self.loads_data_ok,
+            "final_media": self.final_media.as_ref().map(|m| anon_id(m)),
+            "violations": self.violations.iter().map(|v| json!({
+                "index": v.index, "kind": v.kind.as_str(),
+            })).collect::<Vec<_>>(),
+        })
     }
     pub fn to_json(&self) -> Value {
         json!({
             "schema": "biosdevkit-persistence-v1",
+            "verdict": self.verdict().as_str(),
+            "loads_data_ok": self.loads_data_ok,
             "compliant": self.is_compliant(),
             "has_evidence": self.has_evidence(),
             "saves_observed": self.saves_observed,
@@ -138,6 +218,16 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
     let mut violations = Vec::new();
     let mut saves_observed = 0usize;
     let mut loads_ok = 0usize;
+    let mut loads_data_ok = 0usize;
+    // (effective_media_key, id) -> (generation, size, digest_lowercase)
+    let mut records: BTreeMap<(String, String), (u64, usize, String)> = BTreeMap::new();
+    let eff_key = |contract: &PersistContract, media: &Option<String>| -> String {
+        if contract.save_bound_to_media {
+            media_key(media)
+        } else {
+            "*".to_string()
+        }
+    };
 
     let clear_contexts = |cause: LostCause,
                           contexts: &mut BTreeSet<String>,
@@ -154,8 +244,20 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 saves.insert(media_key(media));
             }
             PersistEvent::Load { media } => {
+                // Policy matrix (CR-BDK-04):
+                // bound=T,requires=T: same-media save required.
+                // bound=T,requires=F: wrong-media still a violation when
+                //   saves exist elsewhere; empty store loads freely.
+                // bound=F,requires=T: any-media save satisfies; id and
+                //   generation (data events) still enforced.
+                // bound=F,requires=F: any load is contractually allowed.
                 let key = media_key(media);
-                if saves.contains(&key) {
+                let satisfied = if contract.save_bound_to_media {
+                    saves.contains(&key)
+                } else {
+                    !saves.is_empty()
+                };
+                if satisfied {
                     loads_ok += 1;
                 } else if contract.save_bound_to_media && !saves.is_empty() {
                     violations.push(Violation {
@@ -171,6 +273,94 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                     });
                 } else {
                     loads_ok += 1;
+                }
+            }
+            PersistEvent::SaveData {
+                media,
+                id,
+                generation,
+                size,
+                digest,
+                success,
+            } => {
+                saves_observed += 1;
+                if !success {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::OperationFailed,
+                        detail: format!("save of '{id}' reported failure"),
+                    });
+                } else {
+                    saves.insert(media_key(media));
+                    records.insert(
+                        (eff_key(contract, media), id.clone()),
+                        (*generation, *size, digest.to_ascii_lowercase()),
+                    );
+                }
+            }
+            PersistEvent::LoadData {
+                media,
+                id,
+                generation,
+                size,
+                digest,
+                success,
+            } => {
+                if !success {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::OperationFailed,
+                        detail: format!("load of '{id}' reported failure"),
+                    });
+                    continue;
+                }
+                let key = (eff_key(contract, media), id.clone());
+                match records.get(&key) {
+                    Some((g, sz, dg)) => {
+                        let mut bad = false;
+                        if *g != *generation {
+                            violations.push(Violation { index, kind: ViolationKind::DataGenerationMismatch, detail: format!("load generation {generation} != save generation {g} for '{id}'") });
+                            bad = true;
+                        }
+                        if *sz != *size {
+                            violations.push(Violation {
+                                index,
+                                kind: ViolationKind::DataSizeMismatch,
+                                detail: format!("load size {size} != save size {sz} for '{id}'"),
+                            });
+                            bad = true;
+                        }
+                        if *dg != digest.to_ascii_lowercase() {
+                            violations.push(Violation {
+                                index,
+                                kind: ViolationKind::DataDigestMismatch,
+                                detail: format!("read-back digest mismatch for '{id}'"),
+                            });
+                            bad = true;
+                        }
+                        if !bad {
+                            loads_data_ok += 1;
+                            loads_ok += 1;
+                        }
+                    }
+                    None => {
+                        if contract.save_bound_to_media && !records.is_empty() {
+                            violations.push(Violation {
+                                index,
+                                kind: ViolationKind::LoadWrongMedia,
+                                detail: format!("data load of '{id}' from wrong media"),
+                            });
+                        } else if contract.load_requires_prior_save {
+                            let kind = ViolationKind::LoadWithoutSave;
+                            violations.push(Violation {
+                                index,
+                                kind,
+                                detail: format!("data load of '{id}' with no matching save"),
+                            });
+                        } else {
+                            loads_ok += 1;
+                        }
+                    }
                 }
             }
             PersistEvent::DiscSwap { media } => {
@@ -218,6 +408,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
             PersistEvent::PowerCycle | PersistEvent::ColdBoot => {
                 if !contract.nvram_survives_power_cycle {
                     saves.clear();
+                    records.clear();
                 }
                 if !contract.context_survives_power_cycle {
                     clear_contexts(LostCause::PowerCycle, &mut contexts, &mut lost);
@@ -228,6 +419,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 // `lost` and `consumed_ids` intentionally survive: an
                 // already-incurred loss must not be washed out (R1-04).
                 saves.clear();
+                records.clear();
                 contexts.clear();
             }
         }
@@ -236,6 +428,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
         violations,
         saves_observed,
         loads_ok,
+        loads_data_ok,
         final_media: current_media,
     }
 }
@@ -400,5 +593,174 @@ mod tests {
         let r = evaluate(&PersistContract::default(), &[]);
         assert!(r.is_compliant());
         assert!(!r.has_evidence());
+    }
+
+    fn save_data(media: Option<&str>, gen: u64, size: usize, digest: &str) -> PersistEvent {
+        PersistEvent::SaveData {
+            media: media.map(|x| x.to_string()),
+            id: "slot1".into(),
+            generation: gen,
+            size,
+            digest: digest.into(),
+            success: true,
+        }
+    }
+    fn load_data(media: Option<&str>, gen: u64, size: usize, digest: &str) -> PersistEvent {
+        PersistEvent::LoadData {
+            media: media.map(|x| x.to_string()),
+            id: "slot1".into(),
+            generation: gen,
+            size,
+            digest: digest.into(),
+            success: true,
+        }
+    }
+
+    #[test]
+    fn data_verified_only_on_exact_match() {
+        let c = PersistContract::default();
+        let ok = evaluate(
+            &c,
+            &[
+                save_data(None, 3, 64, "ab12"),
+                load_data(None, 3, 64, "AB12"),
+            ],
+        );
+        assert_eq!(ok.verdict(), PersistVerdict::DataVerified, "{ok:?}");
+        let bad_digest = evaluate(
+            &c,
+            &[
+                save_data(None, 3, 64, "ab12"),
+                load_data(None, 3, 64, "ffff"),
+            ],
+        );
+        assert_eq!(
+            bad_digest.violations[0].kind,
+            ViolationKind::DataDigestMismatch
+        );
+        assert_eq!(bad_digest.verdict(), PersistVerdict::NonCompliant);
+        let bad_gen = evaluate(
+            &c,
+            &[
+                save_data(None, 3, 64, "ab12"),
+                load_data(None, 2, 64, "ab12"),
+            ],
+        );
+        assert_eq!(
+            bad_gen.violations[0].kind,
+            ViolationKind::DataGenerationMismatch
+        );
+        let bad_size = evaluate(
+            &c,
+            &[
+                save_data(None, 3, 64, "ab12"),
+                load_data(None, 3, 32, "ab12"),
+            ],
+        );
+        assert_eq!(bad_size.violations[0].kind, ViolationKind::DataSizeMismatch);
+        // plain events alone never claim data verification
+        let plain = evaluate(&c, &[save(None), load(None)]);
+        assert_eq!(plain.verdict(), PersistVerdict::EventContractCompliant);
+    }
+
+    #[test]
+    fn policy_matrix_all_four_combinations() {
+        // (bound, requires) x scenarios evaluated table-driven.
+        let cases: &[(bool, bool, &[PersistEvent], bool)] = &[
+            // bound=T requires=T: wrong media load violates
+            (
+                true,
+                true,
+                &[
+                    save_data(Some("disc-a"), 1, 8, "d1"),
+                    load_data(Some("disc-b"), 1, 8, "d1"),
+                ],
+                false,
+            ),
+            // bound=T requires=F: wrong media still violates when saves exist
+            (
+                true,
+                false,
+                &[
+                    save_data(Some("disc-a"), 1, 8, "d1"),
+                    load_data(Some("disc-b"), 1, 8, "d1"),
+                ],
+                false,
+            ),
+            // bound=T requires=F: empty store load allowed
+            (true, false, &[load_data(Some("disc-b"), 1, 8, "d1")], true),
+            // bound=F requires=T: other-media save satisfies but data must match
+            (
+                false,
+                true,
+                &[
+                    save_data(Some("disc-a"), 1, 8, "d1"),
+                    load_data(Some("disc-b"), 1, 8, "d1"),
+                ],
+                true,
+            ),
+            // bound=F requires=T: no save at all violates
+            (false, true, &[load_data(Some("disc-b"), 1, 8, "d1")], false),
+            // bound=F requires=F: load with no save allowed
+            (false, false, &[load_data(Some("disc-b"), 1, 8, "d1")], true),
+            // bound=T requires=T: exact data round-trip ok
+            (
+                true,
+                true,
+                &[
+                    save_data(Some("disc-a"), 7, 8, "d1"),
+                    load_data(Some("disc-a"), 7, 8, "d1"),
+                ],
+                true,
+            ),
+        ];
+        for (i, (bound, requires, events, compliant)) in cases.iter().enumerate() {
+            let c = PersistContract {
+                save_bound_to_media: *bound,
+                load_requires_prior_save: *requires,
+                ..Default::default()
+            };
+            let r = evaluate(&c, events);
+            assert_eq!(
+                r.is_compliant(),
+                *compliant,
+                "case {i} bound={bound} requires={requires}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_operations_are_violations() {
+        let mut failed_save = save_data(None, 1, 8, "d1");
+        if let PersistEvent::SaveData { success, .. } = &mut failed_save {
+            *success = false;
+        }
+        let r = evaluate(&PersistContract::default(), &[failed_save]);
+        assert_eq!(r.violations[0].kind, ViolationKind::OperationFailed);
+    }
+
+    #[test]
+    fn public_report_anonymizes_identifiers() {
+        let seq = vec![
+            PersistEvent::DiscSwap {
+                media: "SecretDisc-XYZ".into(),
+            },
+            save_data(Some("SecretDisc-XYZ"), 1, 8, "d1"),
+            load_data(Some("SecretDisc-XYZ"), 1, 8, "WRONG"),
+        ];
+        let r = evaluate(&PersistContract::default(), &seq);
+        let pub_text = serde_json::to_string(&r.to_public_json()).unwrap();
+        assert!(!pub_text.contains("SecretDisc"), "leaked: {pub_text}");
+        assert!(!pub_text.contains("disc:SecretDisc"), "leaked: {pub_text}");
+        assert!(pub_text.contains("sha256:"));
+        // different media hash differently (collision sanity)
+        let seq2 = vec![PersistEvent::DiscSwap {
+            media: "OtherDisc".into(),
+        }];
+        let r2 = evaluate(&PersistContract::default(), &seq2);
+        assert_ne!(
+            r.to_public_json()["final_media"],
+            r2.to_public_json()["final_media"]
+        );
     }
 }

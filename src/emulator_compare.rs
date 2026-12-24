@@ -13,18 +13,38 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComparePolicy {
     pub ignore_nondeterministic: bool,
     pub ignored_kinds: Vec<String>,
 }
 
-impl Default for ComparePolicy {
-    fn default() -> Self {
-        Self {
-            ignore_nondeterministic: true,
-            ignored_kinds: Vec::new(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareVerdict {
+    /// Compared >0 events, no filtering applied, no divergence.
+    Identical,
+    /// Compared >0 events, no divergence, but policy filtering was applied.
+    IdenticalUnderPolicy,
+    Diverged,
+    /// Zero compared events, everything filtered, or a required lane
+    /// missing on one side. Never a success.
+    InsufficientEvidence,
+}
+
+impl CompareVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompareVerdict::Identical => "IDENTICAL",
+            CompareVerdict::IdenticalUnderPolicy => "IDENTICAL_UNDER_POLICY",
+            CompareVerdict::Diverged => "DIVERGED",
+            CompareVerdict::InsufficientEvidence => "INSUFFICIENT_EVIDENCE",
         }
+    }
+    pub fn is_success(&self) -> bool {
+        matches!(
+            self,
+            CompareVerdict::Identical | CompareVerdict::IdenticalUnderPolicy
+        )
     }
 }
 
@@ -43,6 +63,7 @@ pub struct FirstDivergence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmulatorCompareReport {
+    pub verdict: CompareVerdict,
     pub first: Option<FirstDivergence>,
     pub compared_events: usize,
     pub skipped_nondeterministic: usize,
@@ -52,12 +73,17 @@ pub struct EmulatorCompareReport {
 
 impl EmulatorCompareReport {
     pub fn identical(&self) -> bool {
-        self.first.is_none()
+        self.verdict == CompareVerdict::Identical
+    }
+    pub fn is_success(&self) -> bool {
+        self.verdict.is_success()
     }
     pub fn to_json(&self) -> Value {
         json!({
             "schema": "biosdevkit-emulator-compare-v1",
             "identical": self.identical(),
+            "verdict": self.verdict.as_str(),
+            "success": self.is_success(),
             "compared_events": self.compared_events,
             "skipped_nondeterministic": self.skipped_nondeterministic,
             "skipped_ignored": self.skipped_ignored,
@@ -170,7 +196,8 @@ pub fn compare(
     crate::traces::validate_jsonl(expected)
         .map_err(|_| "invalid expected trace input".to_string())?;
     crate::traces::validate_jsonl(actual).map_err(|_| "invalid actual trace input".to_string())?;
-    let build = |input: &str| -> BTreeMap<LaneKey, Vec<Value>> {
+    let build = |input: &str| -> Result<BTreeMap<LaneKey, Vec<Value>>, String> {
+        let mut runs_per_lane: BTreeMap<LaneKey, BTreeSet<String>> = BTreeMap::new();
         let mut m: BTreeMap<LaneKey, Vec<Value>> = BTreeMap::new();
         for line in input.lines() {
             if line.trim().is_empty() {
@@ -185,16 +212,26 @@ pub fn compare(
                 v["stream_id"].as_str().unwrap_or("").to_string(),
                 v["cpu"].as_str().unwrap_or("").to_string(),
             );
+            runs_per_lane
+                .entry(key.clone())
+                .or_default()
+                .insert(v["run_id"].as_str().unwrap_or("").to_string());
             m.entry(key).or_default().push(v);
         }
-        m
+        // CR-BDK-02: one lane must come from exactly one execution.
+        // Mixed runs in a lane are rejected, ids never echoed.
+        if runs_per_lane.values().any(|runs| runs.len() > 1) {
+            return Err("mixed run ids within a lane: explicit single-run capture required".into());
+        }
+        Ok(m)
     };
-    let left = build(expected);
-    let right = build(actual);
+    let left = build(expected)?;
+    let right = build(actual)?;
     let mut lane_keys: Vec<LaneKey> = left.keys().chain(right.keys()).cloned().collect();
     lane_keys.sort();
     lane_keys.dedup();
     let mut report = EmulatorCompareReport {
+        verdict: CompareVerdict::InsufficientEvidence,
         first: None,
         compared_events: 0,
         skipped_nondeterministic: 0,
@@ -231,6 +268,7 @@ pub fn compare(
                     expected_kind: public_kind(&lf[i]),
                     actual_kind: public_kind(&rf[i]),
                 });
+                report.verdict = CompareVerdict::Diverged;
                 return Ok(report);
             }
         }
@@ -247,9 +285,17 @@ pub fn compare(
                 expected_kind: ek,
                 actual_kind: ak,
             });
+            report.verdict = CompareVerdict::InsufficientEvidence;
             return Ok(report);
         }
     }
+    report.verdict = if report.compared_events == 0 {
+        CompareVerdict::InsufficientEvidence
+    } else if report.skipped_nondeterministic > 0 || report.skipped_ignored > 0 {
+        CompareVerdict::IdenticalUnderPolicy
+    } else {
+        CompareVerdict::Identical
+    };
     Ok(report)
 }
 
@@ -313,8 +359,17 @@ mod tests {
             ),
             ev(2, "bios_call", ""),
         ]);
+        // CR-BDK-01: the *default* policy must not let input-side flags
+        // filter evidence; only an explicit trusted opt-in may.
         let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
-        assert!(r.identical());
+        assert_eq!(r.verdict, CompareVerdict::Diverged);
+        let trusting = ComparePolicy {
+            ignore_nondeterministic: true,
+            ignored_kinds: vec![],
+        };
+        let r = compare(&a, &b, &trusting).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::IdenticalUnderPolicy);
+        assert!(r.is_success());
         assert_eq!(r.skipped_nondeterministic, 2);
         let strict = ComparePolicy {
             ignore_nondeterministic: false,
@@ -333,9 +388,10 @@ mod tests {
             ignored_kinds: vec!["interrupt".into()],
         };
         let r = compare(&a, &b, &policy).unwrap();
-        assert!(r.identical());
+        assert_eq!(r.verdict, CompareVerdict::IdenticalUnderPolicy);
         assert_eq!(r.skipped_ignored, 1);
         let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::InsufficientEvidence);
         let d = r.first.as_ref().unwrap();
         assert_eq!(d.differing_fields, vec!["<missing>".to_string()]);
         assert_eq!(d.expected_kind.as_deref(), Some("interrupt"));
@@ -382,5 +438,33 @@ mod tests {
             vec!["address".to_string()]
         );
         assert!(compare("junk", &b, &ComparePolicy::default()).is_err());
+    }
+
+    #[test]
+    fn all_events_filtered_is_insufficient_not_identical() {
+        let a = join(&[ev(
+            1,
+            "device_event",
+            ",\"details\":{\"nondeterministic\":true}",
+        )]);
+        let trusting = ComparePolicy {
+            ignore_nondeterministic: true,
+            ignored_kinds: vec![],
+        };
+        let r = compare(&a, &a, &trusting).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::InsufficientEvidence);
+        assert!(!r.is_success());
+        assert_eq!(r.compared_events, 0);
+    }
+
+    #[test]
+    fn mixed_runs_in_one_lane_rejected() {
+        let a = join(&[ev(1, "bios_call", ""), ev2(2, "bios_call", "", "run2")]);
+        let r = compare(&a, &a, &ComparePolicy::default());
+        assert!(r.unwrap_err().contains("mixed run ids"));
+    }
+
+    fn ev2(seq: u64, kind: &str, extra: &str, run: &str) -> String {
+        format!("{{\"schema_version\":1,\"sequence\":{seq},\"run_id\":\"{run}\",\"stream_id\":\"s\",\"cpu\":\"arm60\",\"event\":\"{kind}\",\"registers\":{{}}{extra}}}")
     }
 }

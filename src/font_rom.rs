@@ -13,7 +13,16 @@
 //! `PublicDomain-Shinonome`); Unifont-derived ROMs remain under
 //! SIL OFL 1.1 (plus upstream GPL conditions). Never conflate the two.
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Resource ceilings (CR-BDK-13). Sizes above these are rejected before
+/// any allocation proportional to the layout is attempted.
+pub const MAX_ROW_BYTES: u64 = 1 << 20;
+pub const MAX_GLYPH_BYTES: u64 = 1 << 24;
+pub const MAX_ROM_BYTES: u64 = 1 << 29;
+pub const MAX_GLYPHS: u32 = 1 << 24;
+/// Cap on legacy pair enumeration output (CR-BDK-14).
+pub const MAX_DUPLICATE_PAIRS: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitOrder {
@@ -56,6 +65,28 @@ impl GlyphLayout {
         if self.glyph_count == 0 {
             return Err("glyph_count must be nonzero".into());
         }
+        if self.glyph_count > MAX_GLYPHS {
+            return Err(format!(
+                "glyph_count {} exceeds limit {MAX_GLYPHS}",
+                self.glyph_count
+            ));
+        }
+        if self.packed_row_bytes() > MAX_ROW_BYTES {
+            return Err(format!(
+                "packed row {} exceeds limit {MAX_ROW_BYTES}",
+                self.packed_row_bytes()
+            ));
+        }
+        if let Some(s) = self.row_stride_bytes {
+            if u64::from(s) > MAX_ROW_BYTES {
+                return Err(format!(
+                    "row_stride_bytes {s} exceeds limit {MAX_ROW_BYTES}"
+                ));
+            }
+        }
+        if self.glyph_stride_bytes_ceil_exceeds() {
+            return Err("glyph size exceeds limit".into());
+        }
         if self.packed_row_bytes() > u64::from(u32::MAX) {
             return Err("packed row bytes overflow u32".into());
         }
@@ -81,6 +112,12 @@ impl GlyphLayout {
             _ => self.packed_row_bytes(),
         }
     }
+    fn glyph_stride_bytes_ceil_exceeds(&self) -> bool {
+        self.row_stride()
+            .checked_mul(u64::from(self.glyph_height_px))
+            .map(|v| v > MAX_GLYPH_BYTES)
+            .unwrap_or(true)
+    }
     pub fn glyph_stride_bytes(&self) -> Result<u64, String> {
         self.validate()?;
         self.row_stride()
@@ -105,13 +142,18 @@ impl GlyphLayout {
     }
     pub fn rom_size(&self) -> Result<u64, String> {
         self.validate()?;
-        self.base_offset
+        let total = self
+            .base_offset
             .checked_add(
                 u64::from(self.glyph_count)
                     .checked_mul(self.glyph_stride_bytes()?)
                     .ok_or("rom size overflow")?,
             )
-            .ok_or_else(|| "rom size overflow".to_string())
+            .ok_or_else(|| "rom size overflow".to_string())?;
+        if total > MAX_ROM_BYTES {
+            return Err(format!("rom size {total} exceeds limit {MAX_ROM_BYTES}"));
+        }
+        Ok(total)
     }
     pub fn to_json(&self) -> Value {
         json!({
@@ -173,7 +215,12 @@ pub fn pack_row(pixels: &[u16], layout: &GlyphLayout) -> Result<Vec<u8>, String>
     if pixels.iter().any(|p| u32::from(*p) >= max) {
         return Err(format!("pixel value >= 2^{}", layout.bits_per_pixel));
     }
-    let mut out = vec![0u8; layout.row_stride() as usize];
+    let stride =
+        usize::try_from(layout.row_stride()).map_err(|_| "row stride exceeds usize".to_string())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(stride)
+        .map_err(|_| "row allocation failed".to_string())?;
+    out.resize(stride, 0);
     match layout.bits_per_pixel {
         8 => {
             for (i, p) in pixels.iter().enumerate() {
@@ -226,13 +273,32 @@ pub fn unpack_row(bytes: &[u8], layout: &GlyphLayout) -> Result<Vec<u16>, String
     Ok(out)
 }
 
-/// Pairs of glyph indices whose packed bytes are identical.
+/// Groups of glyph indices with identical packed bytes, sorted by
+/// first index. Uses ordered grouping plus exact byte comparison —
+/// no O(n^2) scan, no hash-collision risk (CR-BDK-14). Result size is
+/// O(n) groups worst case, never O(n^2).
+pub fn duplicate_glyph_groups(glyphs: &[Vec<u8>]) -> Vec<Vec<usize>> {
+    let mut by_bytes: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    for (i, g) in glyphs.iter().enumerate() {
+        by_bytes.entry(g.as_slice()).or_default().push(i);
+    }
+    let mut groups: Vec<Vec<usize>> = by_bytes.into_values().filter(|g| g.len() > 1).collect();
+    groups.sort_by_key(|g| g[0]);
+    groups
+}
+
+/// Pairs of duplicated glyphs, derived from `duplicate_glyph_groups`.
+/// Capped at `MAX_DUPLICATE_PAIRS` entries in deterministic order so
+/// pathological inputs (all glyphs identical) cannot explode output.
 pub fn find_duplicate_glyphs(glyphs: &[Vec<u8>]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
-    for i in 0..glyphs.len() {
-        for j in (i + 1)..glyphs.len() {
-            if glyphs[i] == glyphs[j] {
-                pairs.push((i, j));
+    'outer: for group in duplicate_glyph_groups(glyphs) {
+        for a in 0..group.len() {
+            for b in (a + 1)..group.len() {
+                pairs.push((group[a], group[b]));
+                if pairs.len() >= MAX_DUPLICATE_PAIRS {
+                    break 'outer;
+                }
             }
         }
     }
@@ -335,11 +401,48 @@ mod tests {
         l.glyph_height_px = u32::MAX;
         l.glyph_count = 256;
         assert_eq!(l.packed_row_bytes(), 0x2000_0000);
-        assert!(l.validate().is_ok());
+        assert!(l.validate().is_err()); // now also bounded by MAX_ROW_BYTES
         assert!(l.rom_size().is_err());
         let mut z = layout(1, BitOrder::MsbFirst);
         z.row_stride_bytes = Some(0);
         assert!(z.validate().is_err());
+    }
+
+    #[test]
+    fn resource_limits_reject_oversize_layouts() {
+        let mut l = layout(8, BitOrder::MsbFirst);
+        l.glyph_width_px = 2_000_000; // packed row 2MB > 1MiB
+        assert!(l.validate().unwrap_err().contains("exceeds limit"));
+        let mut l2 = layout(8, BitOrder::MsbFirst);
+        l2.glyph_count = MAX_GLYPHS + 1;
+        assert!(l2.validate().is_err());
+        let mut l3 = layout(1, BitOrder::MsbFirst);
+        l3.glyph_height_px = 100_000; // glyph stride 200_000 < 16MiB ok; make rom huge:
+        l3.glyph_count = MAX_GLYPHS;
+        assert!(l3.rom_size().unwrap_err().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn duplicate_groups_scale_and_cap() {
+        // Shinonome-scale: 8000 distinct glyphs, one duplicated pair.
+        let glyphs: Vec<Vec<u8>> = (0..8000u32)
+            .map(|i| {
+                let mut v = vec![0u8; 32];
+                v[0..4].copy_from_slice(&i.to_le_bytes());
+                v
+            })
+            .collect();
+        let groups = duplicate_glyph_groups(&glyphs);
+        assert!(groups.is_empty());
+        let mut g2 = glyphs.clone();
+        g2[123] = g2[4567].clone();
+        assert_eq!(duplicate_glyph_groups(&g2), vec![vec![123, 4567]]);
+        // all-identical: groups stay O(n), pairs capped
+        let same = vec![vec![7u8; 16]; 5000];
+        assert_eq!(duplicate_glyph_groups(&same).len(), 1);
+        assert_eq!(duplicate_glyph_groups(&same)[0].len(), 5000);
+        let pairs = find_duplicate_glyphs(&same);
+        assert_eq!(pairs.len(), MAX_DUPLICATE_PAIRS);
     }
 
     #[test]

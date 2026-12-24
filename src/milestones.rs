@@ -18,6 +18,11 @@ pub struct MilestoneDef {
     pub forbids: Vec<String>,
     /// Milestone ids that must be Reached first.
     pub after: Vec<String>,
+    /// Typed predicates (in addition to `requires` event kinds).
+    pub predicates: Vec<Predicate>,
+    /// Explicitly allow sharing a witness event with other milestones.
+    /// Default false: one event witnesses at most one milestone.
+    pub allow_event_reuse: bool,
 }
 
 impl MilestoneDef {
@@ -27,6 +32,8 @@ impl MilestoneDef {
             requires: Vec::new(),
             forbids: Vec::new(),
             after: Vec::new(),
+            predicates: Vec::new(),
+            allow_event_reuse: false,
         }
     }
     pub fn requires(mut self, events: &[&str]) -> Self {
@@ -39,6 +46,14 @@ impl MilestoneDef {
     }
     pub fn after(mut self, preds: &[&str]) -> Self {
         self.after = preds.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    pub fn predicates(mut self, preds: Vec<Predicate>) -> Self {
+        self.predicates = preds;
+        self
+    }
+    pub fn allow_event_reuse(mut self, allow: bool) -> Self {
+        self.allow_event_reuse = allow;
         self
     }
 }
@@ -62,6 +77,7 @@ impl MilestoneStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MilestoneResult {
+    pub witness: Option<usize>,
     pub id: String,
     pub status: MilestoneStatus,
     pub observed: Vec<String>,
@@ -105,10 +121,155 @@ fn topo_order(defs: &[MilestoneDef]) -> Result<Vec<usize>, String> {
     Ok(order)
 }
 
+/// Typed evidence event (CR-BDK-10). Carries session provenance:
+/// run/stream/cpu/sequence plus address, registers and details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedEvent {
+    pub kind: String,
+    pub address: Option<String>,
+    pub registers: BTreeMap<String, String>,
+    pub details: serde_json::Map<String, Value>,
+    pub run_id: String,
+    pub stream_id: String,
+    pub cpu: String,
+    pub sequence: u64,
+}
+
+impl TypedEvent {
+    pub fn kind_only(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            address: None,
+            registers: BTreeMap::new(),
+            details: serde_json::Map::new(),
+            run_id: String::new(),
+            stream_id: String::new(),
+            cpu: String::new(),
+            sequence: 0,
+        }
+    }
+}
+
+/// Typed predicate over a single evidence event. All predicates of a
+/// milestone must hold on its witness event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Predicate {
+    EventKind(String),
+    Address(String),
+    RegisterEquals { key: String, value: String },
+    RegisterPresent(String),
+    DetailPresent(String),
+    DetailEqualsJson { key: String, json: String },
+    RunId(String),
+    StreamId(String),
+    Cpu(String),
+    SequenceAtLeast(u64),
+    SequenceEquals(u64),
+}
+
+impl Predicate {
+    pub fn matches(&self, ev: &TypedEvent) -> bool {
+        match self {
+            Predicate::EventKind(k) => &ev.kind == k,
+            Predicate::Address(a) => ev.address.as_deref() == Some(a.as_str()),
+            Predicate::RegisterEquals { key, value } => ev.registers.get(key) == Some(value),
+            Predicate::RegisterPresent(k) => ev.registers.contains_key(k),
+            Predicate::DetailPresent(k) => ev.details.contains_key(k),
+            Predicate::DetailEqualsJson { key, json } => {
+                ev.details.get(key).map(|v| v.to_string()).as_deref() == Some(json.as_str())
+            }
+            Predicate::RunId(r) => &ev.run_id == r,
+            Predicate::StreamId(s) => &ev.stream_id == s,
+            Predicate::Cpu(c) => &ev.cpu == c,
+            Predicate::SequenceAtLeast(n) => ev.sequence >= *n,
+            Predicate::SequenceEquals(n) => ev.sequence == *n,
+        }
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            Predicate::EventKind(k) => format!("kind={k}"),
+            Predicate::Address(a) => format!("address={a}"),
+            Predicate::RegisterEquals { key, .. } => format!("register {key}"),
+            Predicate::RegisterPresent(k) => format!("register present {k}"),
+            Predicate::DetailPresent(k) => format!("detail present {k}"),
+            Predicate::DetailEqualsJson { key, .. } => format!("detail {key}"),
+            Predicate::RunId(_) => "run_id".into(),
+            Predicate::StreamId(_) => "stream_id".into(),
+            Predicate::Cpu(_) => "cpu".into(),
+            Predicate::SequenceAtLeast(_) => "sequence>=".into(),
+            Predicate::SequenceEquals(_) => "sequence=".into(),
+        }
+    }
+}
+
 pub fn evaluate(
     defs: &[MilestoneDef],
     observed_events: &[String],
 ) -> Result<Vec<MilestoneResult>, String> {
+    let typed: Vec<TypedEvent> = observed_events
+        .iter()
+        .map(|k| TypedEvent::kind_only(k.clone()))
+        .collect();
+    Ok(evaluate_typed(defs, &typed)?.results)
+}
+
+/// Full evaluation report with separated completion notions (CR-BDK-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneReport {
+    pub results: Vec<MilestoneResult>,
+}
+
+impl MilestoneReport {
+    pub fn terminal_reached(&self, terminal_id: &str) -> bool {
+        self.results
+            .iter()
+            .any(|r| r.id == terminal_id && r.status == MilestoneStatus::Reached)
+    }
+    pub fn required_all_reached(&self) -> bool {
+        !self.results.is_empty()
+            && self
+                .results
+                .iter()
+                .all(|r| r.status == MilestoneStatus::Reached)
+    }
+    pub fn contract_compliant(&self) -> bool {
+        self.results
+            .iter()
+            .all(|r| r.status != MilestoneStatus::Violated)
+    }
+    pub fn evidence_sufficient(&self) -> bool {
+        self.required_all_reached() && self.results.iter().all(|r| r.witness.is_some())
+    }
+    pub fn overall_complete(&self, terminal_id: &str) -> bool {
+        self.terminal_reached(terminal_id)
+            && self.required_all_reached()
+            && self.contract_compliant()
+            && self.evidence_sufficient()
+    }
+    pub fn to_json(&self, terminal_id: &str) -> Value {
+        json!({
+            "schema": "biosdevkit-milestones-v2",
+            "terminal_reached": self.terminal_reached(terminal_id),
+            "required_all_reached": self.required_all_reached(),
+            "contract_compliant": self.contract_compliant(),
+            "evidence_sufficient": self.evidence_sufficient(),
+            "overall_complete": self.overall_complete(terminal_id),
+            "results": self.results.iter().map(|r| json!({
+                "id": r.id, "status": r.status.as_str(), "witness": r.witness,
+                "observed": r.observed, "missing": r.missing,
+                "violated_by": r.violated_by, "order_violations": r.order_violations,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+pub fn evaluate_typed(
+    defs: &[MilestoneDef],
+    events: &[TypedEvent],
+) -> Result<MilestoneReport, String> {
+    if defs.is_empty() {
+        return Err("empty milestone contract".into());
+    }
     let mut seen_ids = BTreeSet::new();
     for d in defs {
         if d.id.trim().is_empty() {
@@ -117,16 +278,14 @@ pub fn evaluate(
         if !seen_ids.insert(d.id.clone()) {
             return Err(format!("duplicate milestone id {}", d.id));
         }
-        if d.requires.is_empty() {
+        if d.requires.is_empty() && d.predicates.is_empty() {
             return Err(format!(
                 "milestone {} has empty requires; a milestone needs execution evidence",
                 d.id
             ));
         }
-    }
-    for d in defs {
         for p in &d.after {
-            if !seen_ids.contains(p) {
+            if !seen_ids.contains(p) && !defs.iter().any(|x| &x.id == p) {
                 return Err(format!("milestone {} has unknown predecessor {p}", d.id));
             }
             if p == &d.id {
@@ -134,35 +293,27 @@ pub fn evaluate(
             }
         }
     }
-    let observed_set: BTreeSet<&str> = observed_events.iter().map(|s| s.as_str()).collect();
-    let mut first_pos: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, e) in observed_events.iter().enumerate() {
-        first_pos.entry(e.as_str()).or_insert(i);
-    }
     let by_id: BTreeMap<&str, &MilestoneDef> = defs.iter().map(|d| (d.id.as_str(), d)).collect();
     let _ = by_id;
+    let order = topo_order(defs)?;
+    let mut used: BTreeSet<usize> = BTreeSet::new();
     let mut results_map: BTreeMap<String, MilestoneResult> = BTreeMap::new();
-    for &i in &topo_order(defs)? {
+    for &i in &order {
         let d = &defs[i];
-        let observed: Vec<String> = d
+        let mut preds: Vec<Predicate> = d
             .requires
             .iter()
-            .filter(|r| observed_set.contains(r.as_str()))
-            .cloned()
+            .map(|r| Predicate::EventKind(r.clone()))
             .collect();
-        let missing: Vec<String> = d
-            .requires
-            .iter()
-            .filter(|r| !observed_set.contains(r.as_str()))
-            .cloned()
-            .collect();
+        preds.extend(d.predicates.iter().cloned());
+        let matches_anywhere = events.iter().any(|ev| preds.iter().all(|p| p.matches(ev)));
         let violated_by: Vec<String> = d
             .forbids
             .iter()
-            .filter(|r| observed_set.contains(r.as_str()))
+            .filter(|f| events.iter().any(|ev| ev.kind == **f))
             .cloned()
             .collect();
-        let order_violations: Vec<String> = d
+        let pred_not_reached: Vec<String> = d
             .after
             .iter()
             .filter(|p| {
@@ -173,43 +324,71 @@ pub fn evaluate(
             })
             .cloned()
             .collect();
-        let mut order_violations = order_violations;
-        if !d.requires.is_empty() && missing.is_empty() {
-            let own_earliest = d
-                .requires
-                .iter()
-                .filter_map(|r| first_pos.get(r.as_str()))
-                .min()
-                .copied();
-            if let Some(own) = own_earliest {
-                for pred_id in &d.after {
-                    if let Some(pred) = by_id.get(pred_id.as_str()) {
-                        let pred_latest = pred
-                            .requires
-                            .iter()
-                            .filter_map(|r| first_pos.get(r.as_str()))
-                            .max()
-                            .copied();
-                        if let Some(pl) = pred_latest {
-                            if pl > own && !order_violations.contains(pred_id) {
-                                order_violations.push(pred_id.clone());
-                            }
-                        }
+        // Witness search: earliest event satisfying all predicates,
+        // strictly after every predecessor witness, and unused unless
+        // reuse was explicitly allowed (CR-BDK-11). Later occurrences
+        // are considered, so repeated events are not falsely rejected.
+        let min_idx: Option<usize> = if d.after.is_empty() {
+            None
+        } else {
+            let mut m: Option<usize> = None;
+            let mut ok = true;
+            for p in &d.after {
+                match results_map.get(p.as_str()).and_then(|r| r.witness) {
+                    Some(w) => m = Some(m.map_or(w, |cur| cur.max(w))),
+                    None => {
+                        ok = false;
+                        break;
                     }
                 }
             }
-        }
-        let status = if !violated_by.is_empty()
-            || (!d.requires.is_empty() && missing.is_empty() && !order_violations.is_empty())
-        {
-            MilestoneStatus::Violated
-        } else if !missing.is_empty() || !order_violations.is_empty() {
-            // predecessor not reached and own evidence missing: not reached
-            // (ordering violation is only promoted when evidence present)
-            MilestoneStatus::NotReached
-        } else {
-            MilestoneStatus::Reached
+            if ok {
+                m
+            } else {
+                None
+            }
         };
+        let witness = events
+            .iter()
+            .enumerate()
+            .find(|(idx, ev)| {
+                (min_idx.is_none_or(|m| *idx > m))
+                    && (d.allow_event_reuse || !used.contains(idx))
+                    && preds.iter().all(|p| p.matches(ev))
+            })
+            .map(|(idx, _)| idx);
+        let (status, order_violations) = if !violated_by.is_empty() {
+            (MilestoneStatus::Violated, pred_not_reached.clone())
+        } else if witness.is_some() && pred_not_reached.is_empty() {
+            (MilestoneStatus::Reached, Vec::new())
+        } else if matches_anywhere && !d.requires.is_empty() {
+            // Evidence exists but cannot be lawfully assigned
+            // (predecessor missing / out of order / already used).
+            let mut ov = pred_not_reached.clone();
+            if ov.is_empty() && !d.allow_event_reuse {
+                ov.push("<evidence-reuse-or-order>".to_string());
+            }
+            (MilestoneStatus::Violated, ov)
+        } else if matches_anywhere {
+            (MilestoneStatus::Violated, pred_not_reached.clone())
+        } else {
+            (MilestoneStatus::NotReached, pred_not_reached.clone())
+        };
+        if let Some(w) = witness {
+            if status == MilestoneStatus::Reached && !d.allow_event_reuse {
+                used.insert(w);
+            }
+        }
+        let observed: Vec<String> = preds
+            .iter()
+            .filter(|p| events.iter().any(|ev| p.matches(ev)))
+            .map(|p| p.describe())
+            .collect();
+        let missing: Vec<String> = preds
+            .iter()
+            .filter(|p| !events.iter().any(|ev| p.matches(ev)))
+            .map(|p| p.describe())
+            .collect();
         results_map.insert(
             d.id.clone(),
             MilestoneResult {
@@ -219,16 +398,55 @@ pub fn evaluate(
                 missing,
                 violated_by,
                 order_violations,
+                witness,
             },
         );
     }
-    Ok(defs
-        .iter()
-        .map(|d| results_map[d.id.as_str()].clone())
-        .collect())
+    Ok(MilestoneReport {
+        results: defs
+            .iter()
+            .map(|d| results_map[d.id.as_str()].clone())
+            .collect(),
+    })
 }
 
-/// Extract the ordered `event` names from Trace Event v1 JSONL evidence.
+/// Parse Trace Event v1 JSONL into typed events with provenance.
+pub fn parse_typed_events(jsonl: &str) -> Result<Vec<TypedEvent>, String> {
+    crate::traces::validate_jsonl(jsonl).map_err(|_| "invalid trace evidence".to_string())?;
+    let mut out = Vec::new();
+    for line in jsonl.lines() {
+        let v: Value =
+            serde_json::from_str(line).map_err(|_| "invalid trace evidence".to_string())?;
+        let registers: BTreeMap<String, String> = v
+            .get("registers")
+            .and_then(|r| r.as_object())
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(TypedEvent {
+            kind: v["event"].as_str().unwrap_or("").to_string(),
+            address: v
+                .get("address")
+                .and_then(|a| a.as_str())
+                .map(|s| s.to_string()),
+            registers,
+            details: v
+                .get("details")
+                .and_then(|d| d.as_object())
+                .cloned()
+                .unwrap_or_default(),
+            run_id: v["run_id"].as_str().unwrap_or("").to_string(),
+            stream_id: v["stream_id"].as_str().unwrap_or("").to_string(),
+            cpu: v["cpu"].as_str().unwrap_or("").to_string(),
+            sequence: v["sequence"].as_u64().unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
 pub fn parse_trace_events(jsonl: &str) -> Result<Vec<String>, String> {
     crate::traces::validate_jsonl(jsonl).map_err(|_| "invalid trace evidence".to_string())?;
     let mut out = Vec::new();
@@ -303,7 +521,7 @@ mod tests {
     fn missing_evidence_is_not_reached_not_success() {
         let r = evaluate(&chain(), &evts(&["reset_entry", "dram_init_done"])).unwrap();
         assert_eq!(r[2].status, MilestoneStatus::NotReached);
-        assert_eq!(r[2].missing, vec!["os_handoff".to_string()]);
+        assert_eq!(r[2].missing, vec!["kind=os_handoff".to_string()]);
         assert!(!is_complete(&r, "os"));
     }
 
@@ -379,5 +597,93 @@ mod tests {
             vec!["bios_call".to_string(), "bios_return".to_string()]
         );
         assert!(parse_trace_events("not json").is_err());
+    }
+
+    #[test]
+    fn typed_predicates_bind_session_and_values() {
+        let defs = vec![MilestoneDef::new("call").predicates(vec![
+            Predicate::EventKind("bios_call".into()),
+            Predicate::Cpu("arm60".into()),
+            Predicate::RunId("run-1".into()),
+            Predicate::RegisterEquals {
+                key: "r0".into(),
+                value: "0x1".into(),
+            },
+            Predicate::SequenceAtLeast(5),
+        ])];
+        let jsonl = "{\"schema_version\":1,\"sequence\":7,\"run_id\":\"run-1\",\"stream_id\":\"s\",\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{\"r0\":\"0x1\"}}";
+        let events = parse_typed_events(jsonl).unwrap();
+        let report = evaluate_typed(&defs, &events).unwrap();
+        assert!(report.overall_complete("call"));
+        // wrong cpu fails
+        let mut bad = events.clone();
+        bad[0].cpu = "sh2".into();
+        let report = evaluate_typed(&defs, &bad).unwrap();
+        assert!(!report.overall_complete("call"));
+        assert_eq!(report.results[0].status, MilestoneStatus::NotReached);
+    }
+
+    #[test]
+    fn witness_not_reused_unless_explicitly_allowed() {
+        // One event cannot witness two milestones by default (CR-BDK-11).
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["e"]),
+            MilestoneDef::new("b").requires(&["e"]).after(&["a"]),
+        ];
+        let r = evaluate_typed(&defs, &[TypedEvent::kind_only("e")]).unwrap();
+        assert_eq!(r.results[0].status, MilestoneStatus::Reached);
+        assert_eq!(r.results[1].status, MilestoneStatus::Violated);
+        // With a second occurrence the chain completes.
+        let ev = vec![TypedEvent::kind_only("e"), TypedEvent::kind_only("e")];
+        let r = evaluate_typed(&defs, &ev).unwrap();
+        assert!(r.overall_complete("b"));
+        // Explicit reuse allows sharing the single event.
+        let defs2 = vec![
+            MilestoneDef::new("a").requires(&["e"]),
+            MilestoneDef::new("b")
+                .requires(&["e"])
+                .after(&["a"])
+                .allow_event_reuse(true),
+        ];
+        // strict temporal order still applies: b needs an event after a's
+        // witness unless reuse also relaxes order (it does not), so this
+        // remains violated; document via assertion.
+        let r = evaluate_typed(&defs2, &[TypedEvent::kind_only("e")]).unwrap();
+        assert_eq!(r.results[1].status, MilestoneStatus::Violated);
+    }
+
+    #[test]
+    fn repeated_event_later_occurrence_not_falsely_rejected() {
+        // Predecessor evidence occurs, then own event occurs twice;
+        // the later lawful witness must be usable.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["x"]),
+            MilestoneDef::new("b").requires(&["y"]).after(&["a"]),
+        ];
+        let ev = evts(&["y", "x", "y"]);
+        let report = evaluate(&defs, &ev).unwrap();
+        assert!(report.iter().all(|r| r.status == MilestoneStatus::Reached));
+    }
+
+    #[test]
+    fn empty_contract_rejected_and_terminal_alone_not_complete() {
+        assert!(evaluate(&[], &[]).unwrap_err().contains("empty"));
+        // terminal reached but a required milestone violated -> not overall
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]).forbids(&["bad"]),
+            MilestoneDef::new("t").requires(&["et"]).after(&["a"]),
+        ];
+        // a violated, t cannot be reached lawfully either
+        let r = evaluate_typed(
+            &defs,
+            &[
+                TypedEvent::kind_only("ea"),
+                TypedEvent::kind_only("bad"),
+                TypedEvent::kind_only("et"),
+            ],
+        )
+        .unwrap();
+        assert!(!r.overall_complete("t"));
+        assert!(!r.contract_compliant());
     }
 }

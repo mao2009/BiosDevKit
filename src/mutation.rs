@@ -33,6 +33,11 @@ pub enum MutationState {
     Invalid,
     Error,
     Timeout,
+    SyntaxError,
+    UncaughtException,
+    LaunchFailure,
+    AbnormalExit,
+    InsufficientEvidence,
 }
 
 impl MutationState {
@@ -47,6 +52,11 @@ impl MutationState {
             MutationState::Invalid => "INVALID",
             MutationState::Error => "ERROR",
             MutationState::Timeout => "TIMEOUT",
+            MutationState::SyntaxError => "SYNTAX_ERROR",
+            MutationState::UncaughtException => "UNCAUGHT_EXCEPTION",
+            MutationState::LaunchFailure => "LAUNCH_FAILURE",
+            MutationState::AbnormalExit => "ABNORMAL_EXIT",
+            MutationState::InsufficientEvidence => "INSUFFICIENT_EVIDENCE",
         }
     }
 }
@@ -63,6 +73,7 @@ pub struct MutationDef {
     /// the source test exits 1 with a FAIL message. Any other clean exit
     /// code is an `Error`, because the harness itself misbehaved.
     pub expected_detector_codes: Vec<i32>,
+    pub detector_id: String,
 }
 
 impl MutationDef {
@@ -79,6 +90,7 @@ impl MutationDef {
             replace: replace.into(),
             skip: false,
             expected_detector_codes: vec![1],
+            detector_id: "detector".to_string(),
         }
     }
 }
@@ -91,11 +103,12 @@ pub struct MutationOutcome {
     /// True when byte-exact restore failed; the run aborts after this
     /// outcome and remaining definitions are not executed.
     pub restore_failed: bool,
+    pub evidence_verified: bool,
 }
 
 impl MutationOutcome {
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "state": self.state.as_str(), "detail": self.detail, "restore_failed": self.restore_failed})
+        json!({"id": self.id, "state": self.state.as_str(), "detail": self.detail, "restore_failed": self.restore_failed, "evidence_verified": self.evidence_verified})
     }
 }
 
@@ -119,30 +132,155 @@ pub enum RunOutcome {
     Signaled(i32),
     Timeout,
     SpawnError(String),
+    ResidualProcesses,
 }
 
-/// Run a command with a hard timeout. Stdout/stderr go to null so a
-/// chatty detector cannot deadlock on a full pipe; classification never
-/// depends on output text (freshness of evidence beats log scraping).
+/// Legacy timeout runner (compat semantics; delegates to env-aware one).
 pub fn run_command_timeout(cmd: &[String], cwd: &Path, timeout: Duration) -> RunOutcome {
+    run_command_timeout_env(cmd, cwd, timeout, &[])
+}
+
+fn kill_grouped(pid: u32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Kill members by scanning /proc (Linux) / ps (macOS): sending
+        // SIGKILL to a negative pgid via external kill proved unreliable
+        // in this environment, per-pid kills are deterministic.
+        let mut members: Vec<u32> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Ok(p) = name.parse::<u32>() else { continue };
+                if let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) {
+                    if let Some(rest) = stat.rsplit(')').next() {
+                        let fields: Vec<&str> = rest.split_whitespace().collect();
+                        if fields.len() > 2 && fields[2] == pid.to_string() {
+                            members.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if members.is_empty() {
+            if let Ok(out) = Command::new("ps")
+                .args(["-eo", "pid=,pgid="])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() == 2 && parts[1] == pid.to_string() {
+                        if let Ok(p) = parts[0].parse::<u32>() {
+                            members.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        for m in members {
+            let _ = Command::new("kill")
+                .args(["-KILL", &m.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+}
+
+fn group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // /proc scan (Linux): pgrp is field 5 of /proc/<pid>/stat.
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) {
+                    // comm may contain spaces/parens; fields after last ')'
+                    if let Some(rest) = stat.rsplit(')').next() {
+                        let fields: Vec<&str> = rest.split_whitespace().collect();
+                        // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
+                        if fields.len() > 2 && fields[2] == pid.to_string() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        // Fallback (macOS): ps pgid column.
+        Command::new("ps")
+            .args(["-eo", "pgid="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim() == pid.to_string())
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Run a command with a hard timeout in its own process group (unix).
+/// On timeout the whole group is killed; after any exit, residual
+/// group members are detected and killed, reported as
+/// `ResidualProcesses`. Windows has no Job Object here (no new deps);
+/// only the direct child is killed and residual detection is skipped
+/// — documented limitation, not silent equivalence.
+pub fn run_command_timeout_env(
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    envs: &[(String, String)],
+) -> RunOutcome {
     if cmd.is_empty() {
         return RunOutcome::SpawnError("empty command".to_string());
     }
-    let mut child = match Command::new(&cmd[0])
+    let mut builder = Command::new(&cmd[0]);
+    builder
         .args(&cmd[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        builder.process_group(0);
+    }
+    let mut child = match builder.spawn() {
         Ok(c) => c,
         Err(e) => return RunOutcome::SpawnError(format!("spawn failed: {e}")),
     };
+    let pid = child.id();
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                #[cfg(unix)]
+                let residual = group_alive(pid);
+                #[cfg(not(unix))]
+                let residual = false;
+                if residual {
+                    kill_grouped(pid, &mut child);
+                    return RunOutcome::ResidualProcesses;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
@@ -154,142 +292,391 @@ pub fn run_command_timeout(cmd: &[String], cwd: &Path, timeout: Duration) -> Run
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
+                    kill_grouped(pid, &mut child);
                     let _ = child.wait();
                     return RunOutcome::Timeout;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_grouped(pid, &mut child);
                 return RunOutcome::SpawnError(format!("wait failed: {e}"));
             }
         }
     }
 }
 
-/// Baseline gate: the detector must pass on the unmodified tree before
-/// any mutant result is meaningful (same rule as the oss-3do harness).
-pub fn run_baseline(cmd: &[String], cwd: &Path, timeout: Duration) -> bool {
-    matches!(
-        run_command_timeout(cmd, cwd, timeout),
-        RunOutcome::ExitCode(0)
-    )
-}
-
-fn run_one(def: &MutationDef, cmd: &[String], cwd: &Path, timeout: Duration) -> MutationOutcome {
-    if def.skip {
-        return MutationOutcome {
-            id: def.id.clone(),
-            state: MutationState::Skipped,
-            detail: "skipped by definition".to_string(),
-            restore_failed: false,
-        };
+fn run_one(
+    def: &MutationDef,
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    mode: EvidenceMode,
+    run_id: &str,
+) -> MutationOutcome {
+    fn oc(
+        id: &str,
+        state: MutationState,
+        detail: String,
+        restore_failed: bool,
+        ev: bool,
+    ) -> MutationOutcome {
+        MutationOutcome {
+            id: id.to_string(),
+            state,
+            detail,
+            restore_failed,
+            evidence_verified: ev,
+        }
     }
-    let original = match std::fs::read(&def.target) {
+    if def.skip {
+        return oc(
+            &def.id,
+            MutationState::Skipped,
+            "skipped by definition".into(),
+            false,
+            false,
+        );
+    }
+    // def.target may be absolute (direct mode tests) or relative to cwd.
+    let target_path: PathBuf = if def.target.is_absolute() {
+        def.target.clone()
+    } else {
+        cwd.join(&def.target)
+    };
+    let original = match std::fs::read(&target_path) {
         Ok(b) => b,
         Err(e) => {
-            return MutationOutcome {
-                id: def.id.clone(),
-                state: MutationState::Invalid,
-                detail: format!("target unreadable: {e}"),
-                restore_failed: false,
-            }
+            return oc(
+                &def.id,
+                MutationState::Invalid,
+                format!("target unreadable: {e}"),
+                false,
+                false,
+            )
         }
     };
     let original_text = match String::from_utf8(original.clone()) {
         Ok(t) => t,
         Err(_) => {
-            return MutationOutcome {
-                id: def.id.clone(),
-                state: MutationState::Invalid,
-                detail: "target is not valid UTF-8".to_string(),
-                restore_failed: false,
-            }
+            return oc(
+                &def.id,
+                MutationState::Invalid,
+                "target is not valid UTF-8".into(),
+                false,
+                false,
+            )
         }
     };
     let mutated = match apply_mutation(&original_text, def) {
         Ok(m) => m,
-        Err(e) => {
-            return MutationOutcome {
-                id: def.id.clone(),
-                state: MutationState::Invalid,
-                detail: e,
-                restore_failed: false,
-            }
-        }
+        Err(e) => return oc(&def.id, MutationState::Invalid, e, false, false),
     };
-    let restore_original = |target: &Path, original: &[u8]| -> Result<(), String> {
-        std::fs::write(target, original).map_err(|e| format!("restore failed: {e}"))?;
+    let restore_original = |target: &Path, orig: &[u8]| -> Result<(), String> {
+        std::fs::write(target, orig).map_err(|e| format!("restore failed: {e}"))?;
         let now = std::fs::read(target).map_err(|e| format!("restore check failed: {e}"))?;
-        if now == original {
+        if now == orig {
             Ok(())
         } else {
-            Err("restored content differs from original".to_string())
+            Err("restored content differs from original".into())
         }
     };
-    if let Err(e) = std::fs::write(&def.target, &mutated) {
-        // A partial write must not strand mutant bytes: restore + verify.
-        let restored = restore_original(&def.target, &original);
-        return MutationOutcome {
-            id: def.id.clone(),
-            state: MutationState::Error,
-            detail: match &restored {
+    if let Err(e) = std::fs::write(&target_path, &mutated) {
+        let restored = restore_original(&target_path, &original);
+        return oc(
+            &def.id,
+            MutationState::Error,
+            match &restored {
                 Ok(()) => format!("could not write mutant: {e}"),
                 Err(re) => format!("could not write mutant: {e}; restore also failed: {re}"),
             },
-            restore_failed: restored.is_err(),
-        };
+            restored.is_err(),
+            false,
+        );
     }
-    let outcome = run_command_timeout(cmd, cwd, timeout);
-    // Restore unconditionally and verify byte-for-byte.
-    let restore = restore_original(&def.target, &original);
-    let (state, detail) = match outcome {
-        RunOutcome::Timeout => (MutationState::Timeout, "detector timed out".to_string()),
-        RunOutcome::SpawnError(e) => (MutationState::Error, e),
-        RunOutcome::Signaled(sig) => (
-            MutationState::Error,
-            format!("detector killed by signal {sig}"),
-        ),
-        RunOutcome::ExitCode(0) => (
-            MutationState::Survived,
-            "detector passed on mutant".to_string(),
-        ),
-        RunOutcome::ExitCode(code) if def.expected_detector_codes.contains(&code) => (
-            MutationState::Detected,
-            format!("detector exit {code} on mutant"),
-        ),
-        RunOutcome::ExitCode(code) => (
-            MutationState::Error,
-            format!("unexpected detector exit {code}"),
-        ),
-    };
+    let envs = detector_env(
+        run_id,
+        &def.id,
+        &def.detector_id,
+        &target_path,
+        mutated.as_bytes(),
+        cwd,
+    );
+    let outcome = run_command_timeout_env(cmd, cwd, timeout, &envs);
+    let restore = restore_original(&target_path, &original);
+    let (state, detail, ev) = classify(&outcome, def, mode, run_id, &envs);
     match restore {
-        Ok(()) => MutationOutcome {
-            id: def.id.clone(),
-            state,
-            detail,
-            restore_failed: false,
-        },
-        Err(e) => MutationOutcome {
-            id: def.id.clone(),
-            state: MutationState::Error,
-            detail: format!("{e}; original outcome: {detail}"),
-            restore_failed: true,
+        Ok(()) => oc(&def.id, state, detail, false, ev),
+        Err(e) => oc(
+            &def.id,
+            MutationState::Error,
+            format!("{e}; original outcome: {detail}"),
+            true,
+            false,
+        ),
+    }
+}
+
+fn detector_env(
+    run_id: &str,
+    mutation_id: &str,
+    detector_id: &str,
+    _target_path: &Path,
+    mutated: &[u8],
+    cwd: &Path,
+) -> Vec<(String, String)> {
+    let evidence_path = cwd.join(".bdk-mutation-evidence.json");
+    vec![
+        ("BDK_RUN_ID".into(), run_id.to_string()),
+        ("BDK_MUTATION_ID".into(), mutation_id.to_string()),
+        ("BDK_DETECTOR_ID".into(), detector_id.to_string()),
+        (
+            "BDK_EVIDENCE_PATH".into(),
+            evidence_path.to_string_lossy().into_owned(),
+        ),
+        ("BDK_TARGET_SHA256".into(), sha256_hex(mutated)),
+    ]
+}
+
+fn classify(
+    outcome: &RunOutcome,
+    def: &MutationDef,
+    mode: EvidenceMode,
+    run_id: &str,
+    envs: &[(String, String)],
+) -> (MutationState, String, bool) {
+    match outcome {
+        RunOutcome::Timeout => (MutationState::Timeout, "detector timed out".into(), false),
+        RunOutcome::SpawnError(e) => (MutationState::LaunchFailure, e.clone(), false),
+        RunOutcome::Signaled(sig) => (
+            MutationState::AbnormalExit,
+            format!("detector killed by signal {sig}"),
+            false,
+        ),
+        RunOutcome::ResidualProcesses => (
+            MutationState::AbnormalExit,
+            "detector left residual descendant processes".into(),
+            false,
+        ),
+        RunOutcome::ExitCode(_) => match mode {
+            EvidenceMode::ExitCodeCompat => match outcome {
+                RunOutcome::ExitCode(0) => (
+                    MutationState::Survived,
+                    "detector passed on mutant".into(),
+                    false,
+                ),
+                RunOutcome::ExitCode(code) if def.expected_detector_codes.contains(code) => (
+                    MutationState::Detected,
+                    format!("detector exit {code} on mutant (compat mode, no evidence)"),
+                    false,
+                ),
+                RunOutcome::ExitCode(code) => (
+                    MutationState::Error,
+                    format!("unexpected detector exit {code}"),
+                    false,
+                ),
+                _ => unreachable!(),
+            },
+            EvidenceMode::StrictEvidence => {
+                let evidence_path = envs
+                    .iter()
+                    .find(|(k, _)| k == "BDK_EVIDENCE_PATH")
+                    .map(|(_, v)| PathBuf::from(v));
+                let target_digest = envs
+                    .iter()
+                    .find(|(k, _)| k == "BDK_TARGET_SHA256")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                match evidence_path {
+                    Some(p) => {
+                        match read_evidence(&p, run_id, &def.id, &def.detector_id, &target_digest) {
+                            Ok(ev) => match ev.verdict.as_str() {
+                                "detected" => (
+                                    MutationState::Detected,
+                                    "strict evidence: detected".into(),
+                                    true,
+                                ),
+                                "survived" => (
+                                    MutationState::Survived,
+                                    "strict evidence: survived".into(),
+                                    true,
+                                ),
+                                "syntax_error" => (
+                                    MutationState::SyntaxError,
+                                    "strict evidence: syntax error".into(),
+                                    true,
+                                ),
+                                "uncaught_exception" => (
+                                    MutationState::UncaughtException,
+                                    "strict evidence: uncaught exception".into(),
+                                    true,
+                                ),
+                                other => (
+                                    MutationState::InsufficientEvidence,
+                                    format!("unknown evidence verdict '{other}'"),
+                                    false,
+                                ),
+                            },
+                            Err(e) => (
+                                MutationState::InsufficientEvidence,
+                                format!("evidence rejected: {e}"),
+                                false,
+                            ),
+                        }
+                    }
+                    None => (
+                        MutationState::InsufficientEvidence,
+                        "no evidence path configured".into(),
+                        false,
+                    ),
+                }
+            }
         },
     }
+}
+
+/// Detector evidence document (strict mode). The detector writes this
+/// JSON to `$BDK_EVIDENCE_PATH` after actually running its checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectorEvidence {
+    pub verdict: String,
+}
+
+pub fn read_evidence(
+    path: &Path,
+    expected_run: &str,
+    expected_mutation: &str,
+    expected_detector: &str,
+    expected_target_sha256: &str,
+) -> Result<DetectorEvidence, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("evidence unreadable: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| "evidence is not valid JSON".to_string())?;
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    if v.get("schema_version").and_then(|x| x.as_u64()) != Some(1) {
+        return Err("unsupported evidence schema_version".into());
+    }
+    if get("run_id") != expected_run {
+        return Err("evidence run_id mismatch (stale or foreign evidence)".into());
+    }
+    if get("mutation_id") != expected_mutation {
+        return Err("evidence mutation_id mismatch".into());
+    }
+    if get("detector_id") != expected_detector {
+        return Err("evidence detector_id mismatch".into());
+    }
+    if !get("target_sha256").eq_ignore_ascii_case(expected_target_sha256) {
+        return Err("evidence target digest mismatch".into());
+    }
+    if v.get("completed").and_then(|x| x.as_bool()) != Some(true) {
+        return Err("evidence does not prove completion".into());
+    }
+    let verdict = get("verdict");
+    if verdict.is_empty() {
+        return Err("evidence verdict missing".into());
+    }
+    Ok(DetectorEvidence {
+        verdict: verdict.to_string(),
+    })
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_all(
+    defs: &[MutationDef],
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    mode: EvidenceMode,
+    run_id: &str,
+) -> Vec<MutationOutcome> {
+    let mut outcomes = Vec::new();
+    let mut aborted = false;
+    for def in defs {
+        if aborted {
+            outcomes.push(MutationOutcome {
+                id: def.id.clone(),
+                state: MutationState::Defined,
+                detail: "not executed: prior restore failed".into(),
+                restore_failed: false,
+                evidence_verified: false,
+            });
+            continue;
+        }
+        // Freshness: any stale evidence file must not survive into the run.
+        let _ = std::fs::remove_file(cwd.join(".bdk-mutation-evidence.json"));
+        let o = run_one(def, cmd, cwd, timeout, mode, run_id);
+        aborted = o.restore_failed;
+        outcomes.push(o);
+    }
+    outcomes
+}
+
+fn new_run_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        COUNTER.with(|c| {
+            let v = c.get() + 1;
+            c.set(v);
+            v
+        })
+    )
+}
+
+thread_local! {
+    static COUNTER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn validate_defs(defs: &[MutationDef]) -> Result<(), String> {
+    if defs.is_empty() {
+        return Err("no mutation definitions".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for d in defs {
+        if d.id.trim().is_empty() {
+            return Err("empty mutation id".into());
+        }
+        if !seen.insert(d.id.clone()) {
+            return Err(format!("duplicate mutation id {}", d.id));
+        }
+        // Target must not escape via parent components (relative form).
+        if d.target
+            .as_os_str()
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|c| c == "..")
+        {
+            return Err(format!("mutation {} target escapes via '..'", d.id));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MutationReport {
     pub outcomes: Vec<MutationOutcome>,
-    /// True when the baseline gate failed and no mutant was executed.
     pub baseline_failed: bool,
     /// True only when the detector was verified against the unmodified
-    /// tree in this run. The no-baseline entry point reports false and
-    /// can never produce a clean gate.
+    /// tree in this run (strict evidence when in strict mode).
     pub baseline_verified: bool,
+    pub run_id: String,
+    /// "strict" or "exit_code_compat" (compat can never pass the gate).
+    pub evidence_mode: String,
+    /// "isolated" or "direct".
+    pub isolation_mode: String,
+    pub isolation_violations: usize,
+    pub definition_error: Option<String>,
 }
 
 impl MutationReport {
@@ -299,8 +686,6 @@ impl MutationReport {
     pub fn defined(&self) -> usize {
         self.outcomes.len()
     }
-    /// Detection rate over mutants that reached a verdict. `None` when
-    /// nothing was executed (never report 0% or 100% on no evidence).
     pub fn detection_rate(&self) -> Option<f64> {
         let escaped = self.count(MutationState::Survived);
         let detected = self.count(MutationState::Detected);
@@ -311,23 +696,55 @@ impl MutationReport {
             Some(detected as f64 / denom as f64)
         }
     }
-    /// Clean gate: at least one mutant executed, every non-skipped
-    /// mutant Detected, and nothing Invalid/Error/Timeout/Survived.
+    /// Strict clean gate: strict evidence mode, verified baseline, at
+    /// least one definition, unique ids, 1-1 outcomes, every outcome
+    /// DETECTED with verified evidence, no restore/isolation failures,
+    /// and no intermediate states (DEFINED/APPLIED/EXECUTED included).
     pub fn is_clean_gate(&self) -> bool {
-        if self.baseline_failed || !self.baseline_verified {
+        if self.baseline_failed || !self.baseline_verified || self.definition_error.is_some() {
             return false;
         }
-        let executed_ok = self.count(MutationState::Detected) > 0;
-        executed_ok
-            && self.count(MutationState::Survived) == 0
-            && self.count(MutationState::Invalid) == 0
-            && self.count(MutationState::Error) == 0
-            && self.count(MutationState::Timeout) == 0
-            && self.count(MutationState::Skipped) == 0
+        if self.evidence_mode != "strict" || self.isolation_violations > 0 {
+            return false;
+        }
+        if self.outcomes.is_empty() {
+            return false;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if self.outcomes.iter().any(|o| !ids.insert(o.id.clone())) {
+            return false;
+        }
+        self.outcomes
+            .iter()
+            .all(|o| o.state == MutationState::Detected && o.evidence_verified && !o.restore_failed)
+    }
+    pub fn validate_against(&self, defs: &[MutationDef]) -> Result<(), String> {
+        validate_defs(defs)?;
+        if self.outcomes.len() != defs.len() {
+            return Err(format!(
+                "outcome count {} != definition count {}",
+                self.outcomes.len(),
+                defs.len()
+            ));
+        }
+        let def_ids: std::collections::BTreeSet<&str> =
+            defs.iter().map(|d| d.id.as_str()).collect();
+        let out_ids: std::collections::BTreeSet<&str> =
+            self.outcomes.iter().map(|o| o.id.as_str()).collect();
+        if def_ids != out_ids {
+            return Err("outcome ids do not match definition ids 1-1".into());
+        }
+        Ok(())
     }
     pub fn to_json(&self) -> Value {
         json!({
             "schema": "biosdevkit-mutation-report-v1",
+            "schema_version": 1,
+            "run_id": self.run_id,
+            "evidence_mode": self.evidence_mode,
+            "isolation_mode": self.isolation_mode,
+            "isolation_violations": self.isolation_violations,
+            "definition_error": self.definition_error,
             "baseline_failed": self.baseline_failed,
             "baseline_verified": self.baseline_verified,
             "defined": self.defined(),
@@ -338,6 +755,12 @@ impl MutationReport {
                 "INVALID": self.count(MutationState::Invalid),
                 "ERROR": self.count(MutationState::Error),
                 "TIMEOUT": self.count(MutationState::Timeout),
+                "SYNTAX_ERROR": self.count(MutationState::SyntaxError),
+                "UNCAUGHT_EXCEPTION": self.count(MutationState::UncaughtException),
+                "LAUNCH_FAILURE": self.count(MutationState::LaunchFailure),
+                "ABNORMAL_EXIT": self.count(MutationState::AbnormalExit),
+                "INSUFFICIENT_EVIDENCE": self.count(MutationState::InsufficientEvidence),
+                "DEFINED": self.count(MutationState::Defined),
             },
             "detection_rate": self.detection_rate(),
             "clean_gate": self.is_clean_gate(),
@@ -346,15 +769,198 @@ impl MutationReport {
     }
 }
 
-/// Run all mutations sequentially. Mutations sharing a target file are
-/// serialized by construction (each is applied, run and restored in
-/// turn), so state leakage between mutants is impossible.
-fn run_all(
+fn defined_outcomes(defs: &[MutationDef], detail: &str) -> Vec<MutationOutcome> {
+    defs.iter()
+        .map(|d| MutationOutcome {
+            id: d.id.clone(),
+            state: MutationState::Defined,
+            detail: detail.to_string(),
+            restore_failed: false,
+            evidence_verified: false,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_from(
+    outcomes: Vec<MutationOutcome>,
+    baseline_failed: bool,
+    baseline_verified: bool,
+    run_id: &str,
+    mode: EvidenceMode,
+    isolation: &str,
+    isolation_violations: usize,
+    definition_error: Option<String>,
+) -> MutationReport {
+    MutationReport {
+        outcomes,
+        baseline_failed,
+        baseline_verified,
+        run_id: run_id.to_string(),
+        evidence_mode: mode.as_str().to_string(),
+        isolation_mode: isolation.to_string(),
+        isolation_violations,
+        definition_error,
+    }
+}
+
+/// Copy a tree without following symlinks (isolation boundary).
+/// Symlinks and special files abort the copy as an isolation violation.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("copy mkdir: {e}"))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("copy readdir: {e}"))? {
+        let entry = entry.map_err(|e| format!("copy entry: {e}"))?;
+        let name = entry.file_name();
+        if name == ".git" || name == "target" || name == ".bdk-mutation-evidence.json" {
+            continue;
+        }
+        let from = entry.path();
+        let ft = std::fs::symlink_metadata(&from).map_err(|e| format!("copy stat: {e}"))?;
+        let to = dst.join(&name);
+        if ft.file_type().is_symlink() {
+            return Err(format!("symlink in isolated tree: {}", from.display()));
+        } else if ft.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if ft.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| format!("copy file: {e}"))?;
+        } else {
+            return Err(format!("special file in isolated tree: {}", from.display()));
+        }
+    }
+    Ok(())
+}
+
+fn temp_copy_root(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "bdk-mut-iso-{}-{}-{}",
+        tag,
+        std::process::id(),
+        new_run_id().replace('-', "_")
+    ))
+}
+
+/// Direct in-place mode with a persistent journal (opt-in only).
+/// A leftover journal from a crashed run blocks subsequent runs.
+const JOURNAL_NAME: &str = ".bdk-mutation-journal";
+
+fn run_direct(
     defs: &[MutationDef],
     cmd: &[String],
     cwd: &Path,
     timeout: Duration,
-) -> Vec<MutationOutcome> {
+    mode: EvidenceMode,
+    run_id: &str,
+    baseline_first: bool,
+) -> MutationReport {
+    let journal = cwd.join(JOURNAL_NAME);
+    if journal.exists() {
+        return report_from(
+            defined_outcomes(
+                defs,
+                "not executed: leftover mutation journal (recover manually)",
+            ),
+            false,
+            false,
+            run_id,
+            mode,
+            "direct",
+            1,
+            Some("leftover mutation journal".into()),
+        );
+    }
+    let _ = std::fs::write(&journal, format!("run={run_id}\n"));
+    let mut baseline_verified = false;
+    let baseline_failed = if baseline_first {
+        let ok = run_baseline_mode(cmd, cwd, timeout, mode, run_id);
+        baseline_verified = ok;
+        !ok
+    } else {
+        false
+    };
+    if baseline_failed {
+        let _ = std::fs::remove_file(&journal);
+        return report_from(
+            defined_outcomes(defs, "not executed: baseline failed"),
+            true,
+            false,
+            run_id,
+            mode,
+            "direct",
+            0,
+            None,
+        );
+    }
+    let outcomes = run_all(defs, cmd, cwd, timeout, mode, run_id);
+    let restore_failed_any = outcomes.iter().any(|o| o.restore_failed);
+    if !restore_failed_any {
+        let _ = std::fs::remove_file(&journal);
+    }
+    report_from(
+        outcomes,
+        false,
+        baseline_verified,
+        run_id,
+        mode,
+        "direct",
+        0,
+        None,
+    )
+}
+
+fn run_isolated(
+    defs: &[MutationDef],
+    cmd: &[String],
+    work_root: &Path,
+    timeout: Duration,
+    mode: EvidenceMode,
+    run_id: &str,
+    baseline_first: bool,
+) -> MutationReport {
+    let mut isolation_violations = 0usize;
+    // Baseline in a pristine copy.
+    if baseline_first {
+        let copy = temp_copy_root("base");
+        let ok = match copy_tree(work_root, &copy) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(copy.join(".bdk-mutation-evidence.json"));
+                let envs = detector_env(run_id, "baseline", "detector", work_root, b"", &copy);
+                let outcome = run_command_timeout_env(cmd, &copy, timeout, &envs);
+                let passed = match mode {
+                    EvidenceMode::StrictEvidence => {
+                        matches!(outcome, RunOutcome::ExitCode(0))
+                            && read_evidence(
+                                &copy.join(".bdk-mutation-evidence.json"),
+                                run_id,
+                                "baseline",
+                                "detector",
+                                &sha256_hex(b""),
+                            )
+                            .map(|ev| ev.verdict == "survived")
+                            .unwrap_or(false)
+                    }
+                    EvidenceMode::ExitCodeCompat => matches!(outcome, RunOutcome::ExitCode(0)),
+                };
+                let _ = std::fs::remove_dir_all(&copy);
+                passed
+            }
+            Err(_) => {
+                isolation_violations += 1;
+                false
+            }
+        };
+        if !ok {
+            return report_from(
+                defined_outcomes(defs, "not executed: baseline failed"),
+                true,
+                false,
+                run_id,
+                mode,
+                "isolated",
+                isolation_violations,
+                None,
+            );
+        }
+    }
     let mut outcomes = Vec::new();
     let mut aborted = false;
     for def in defs {
@@ -362,57 +968,230 @@ fn run_all(
             outcomes.push(MutationOutcome {
                 id: def.id.clone(),
                 state: MutationState::Defined,
-                detail: "not executed: prior restore failed".to_string(),
+                detail: "not executed: prior isolation/restore failure".into(),
                 restore_failed: false,
+                evidence_verified: false,
             });
             continue;
         }
-        let o = run_one(def, cmd, cwd, timeout);
-        aborted = o.restore_failed;
-        outcomes.push(o);
+        let copy = temp_copy_root(&def.id);
+        match copy_tree(work_root, &copy) {
+            Ok(()) => {
+                let o = run_one(def, cmd, &copy, timeout, mode, run_id);
+                // Original tree must be untouched apart from cases where
+                // the caller deliberately passed work_root == copy root.
+                let _ = std::fs::remove_dir_all(&copy);
+                if o.restore_failed {
+                    isolation_violations += 1;
+                    aborted = true;
+                }
+                outcomes.push(o);
+            }
+            Err(e) => {
+                isolation_violations += 1;
+                aborted = true;
+                outcomes.push(MutationOutcome {
+                    id: def.id.clone(),
+                    state: MutationState::Error,
+                    detail: format!("isolation copy failed: {e}"),
+                    restore_failed: false,
+                    evidence_verified: false,
+                });
+            }
+        }
     }
-    outcomes
+    report_from(
+        outcomes,
+        false,
+        baseline_first,
+        run_id,
+        mode,
+        "isolated",
+        isolation_violations,
+        None,
+    )
 }
 
+fn run_baseline_mode(
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    mode: EvidenceMode,
+    run_id: &str,
+) -> bool {
+    let _ = std::fs::remove_file(cwd.join(".bdk-mutation-evidence.json"));
+    let envs = detector_env(run_id, "baseline", "detector", cwd, b"", cwd);
+    let outcome = run_command_timeout_env(cmd, cwd, timeout, &envs);
+    match mode {
+        EvidenceMode::ExitCodeCompat => matches!(outcome, RunOutcome::ExitCode(0)),
+        EvidenceMode::StrictEvidence => {
+            matches!(outcome, RunOutcome::ExitCode(0))
+                && read_evidence(
+                    &cwd.join(".bdk-mutation-evidence.json"),
+                    run_id,
+                    "baseline",
+                    "detector",
+                    &sha256_hex(b""),
+                )
+                .map(|ev| ev.verdict == "survived")
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Legacy baseline helper (exit-code semantics, compat mode only).
+pub fn run_baseline(cmd: &[String], cwd: &Path, timeout: Duration) -> bool {
+    matches!(
+        run_command_timeout(cmd, cwd, timeout),
+        RunOutcome::ExitCode(0)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceMode {
+    /// Detector must emit bound evidence JSON; only mode that can pass
+    /// the strict clean gate.
+    StrictEvidence,
+    /// Legacy exit-code classification (never a strict gate success).
+    ExitCodeCompat,
+}
+
+impl EvidenceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvidenceMode::StrictEvidence => "strict",
+            EvidenceMode::ExitCodeCompat => "exit_code_compat",
+        }
+    }
+}
+
+/// Standard entry point: isolated copies, strict evidence, verified
+/// baseline. This is the only path whose clean gate is meaningful.
+pub fn run_mutations_strict(
+    defs: &[MutationDef],
+    cmd: &[String],
+    work_root: &Path,
+    timeout: Duration,
+) -> MutationReport {
+    let run_id = new_run_id();
+    if let Err(e) = validate_defs(defs) {
+        return report_from(
+            defined_outcomes(defs, &e),
+            false,
+            false,
+            &run_id,
+            EvidenceMode::StrictEvidence,
+            "isolated",
+            0,
+            Some(e),
+        );
+    }
+    run_isolated(
+        defs,
+        cmd,
+        work_root,
+        timeout,
+        EvidenceMode::StrictEvidence,
+        &run_id,
+        true,
+    )
+}
+
+/// Strict evidence, direct in-place mutation with journal (opt-in).
+pub fn run_mutations_strict_direct(
+    defs: &[MutationDef],
+    cmd: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> MutationReport {
+    let run_id = new_run_id();
+    if let Err(e) = validate_defs(defs) {
+        return report_from(
+            defined_outcomes(defs, &e),
+            false,
+            false,
+            &run_id,
+            EvidenceMode::StrictEvidence,
+            "direct",
+            0,
+            Some(e),
+        );
+    }
+    run_direct(
+        defs,
+        cmd,
+        cwd,
+        timeout,
+        EvidenceMode::StrictEvidence,
+        &run_id,
+        true,
+    )
+}
+
+/// Compat entry point (exit-code classification, direct in-place).
+/// Reports evidence_mode="exit_code_compat" and can never pass the
+/// strict clean gate. Retained for harness migration only.
 pub fn run_mutations_with_baseline(
     defs: &[MutationDef],
     cmd: &[String],
     cwd: &Path,
     timeout: Duration,
 ) -> MutationReport {
-    if !run_baseline(cmd, cwd, timeout) {
-        return MutationReport {
-            outcomes: defs
-                .iter()
-                .map(|d| MutationOutcome {
-                    id: d.id.clone(),
-                    state: MutationState::Defined,
-                    detail: "not executed: baseline failed".to_string(),
-                    restore_failed: false,
-                })
-                .collect(),
-            baseline_failed: true,
-            baseline_verified: false,
-        };
+    let run_id = new_run_id();
+    if let Err(e) = validate_defs(defs) {
+        return report_from(
+            defined_outcomes(defs, &e),
+            false,
+            false,
+            &run_id,
+            EvidenceMode::ExitCodeCompat,
+            "direct",
+            0,
+            Some(e),
+        );
     }
-    MutationReport {
-        outcomes: run_all(defs, cmd, cwd, timeout),
-        baseline_failed: false,
-        baseline_verified: true,
-    }
+    run_direct(
+        defs,
+        cmd,
+        cwd,
+        timeout,
+        EVIDENCE_CODE_COMPAT_MARKER,
+        &run_id,
+        true,
+    )
 }
 
+const EVIDENCE_CODE_COMPAT_MARKER: EvidenceMode = EvidenceMode::ExitCodeCompat;
+
+/// Compat, no baseline. baseline_verified is always false.
 pub fn run_mutations(
     defs: &[MutationDef],
     cmd: &[String],
     cwd: &Path,
     timeout: Duration,
 ) -> MutationReport {
-    MutationReport {
-        outcomes: run_all(defs, cmd, cwd, timeout),
-        baseline_failed: false,
-        baseline_verified: false,
+    let run_id = new_run_id();
+    if let Err(e) = validate_defs(defs) {
+        return report_from(
+            defined_outcomes(defs, &e),
+            false,
+            false,
+            &run_id,
+            EvidenceMode::ExitCodeCompat,
+            "direct",
+            0,
+            Some(e),
+        );
     }
+    run_direct(
+        defs,
+        cmd,
+        cwd,
+        timeout,
+        EvidenceMode::ExitCodeCompat,
+        &run_id,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -518,7 +1297,7 @@ mod tests {
         fs::write(&target, "AA").unwrap();
         let def = MutationDef::new("sig", target.clone(), "AA", "Z");
         let r = run_mutations(&[def], &sh("kill -SEGV $$"), &dir, Duration::from_secs(5));
-        assert_eq!(r.outcomes[0].state, MutationState::Error);
+        assert_eq!(r.outcomes[0].state, MutationState::AbnormalExit);
         assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -571,5 +1350,94 @@ mod tests {
         assert_eq!(v["detection_rate"], 0.0);
         assert_eq!(v["clean_gate"], false);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn strict_wrapper(verdict: &str) -> Vec<String> {
+        // Detector wrapper: runs a trivial check then emits bound evidence.
+        let script = format!(
+            "python3 -c \"import json,os,hashlib,subprocess,sys;              ev={{'schema_version':1,'run_id':os.environ['BDK_RUN_ID'],             'mutation_id':os.environ['BDK_MUTATION_ID'],             'detector_id':os.environ.get('BDK_DETECTOR_ID','detector'),             'target_sha256':os.environ.get('BDK_TARGET_SHA256',''),             'verdict':('survived' if os.environ['BDK_MUTATION_ID']=='baseline' else '{verdict}'),'completed':True}};              open(os.environ['BDK_EVIDENCE_PATH'],'w').write(json.dumps(ev))\""
+        );
+        sh(&script)
+    }
+
+    #[test]
+    fn strict_detected_requires_bound_evidence() {
+        let dir = tmpdir("strict");
+        let target = dir.join("src.txt");
+        fs::write(&target, "AA").unwrap();
+        let def = MutationDef::new("m1", PathBuf::from("src.txt"), "AA", "Z");
+        let r = run_mutations_strict(
+            &[def],
+            &strict_wrapper("detected"),
+            &dir,
+            Duration::from_secs(10),
+        );
+        assert_eq!(r.outcomes[0].state, MutationState::Detected, "{r:?}");
+        assert!(r.outcomes[0].evidence_verified);
+        assert!(r.is_clean_gate(), "{:?}", r.to_json());
+        // original untouched by isolated mode
+        assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wrapper_file(dir: &Path, mutant_mode: &str) -> Vec<String> {
+        // mutant_mode: "evidence" | "none" | "stale"
+        let py = format!(
+            "import json,os,sys\nmode='{mutant_mode}'\nmid=os.environ['BDK_MUTATION_ID']\nev={{'schema_version':1,'run_id':os.environ['BDK_RUN_ID'],'mutation_id':mid,'detector_id':os.environ.get('BDK_DETECTOR_ID','detector'),'target_sha256':os.environ.get('BDK_TARGET_SHA256',''),'verdict':'survived' if mid=='baseline' else 'detected','completed':True}}\nif mid!='baseline' and mode=='none': sys.exit(1)\nif mid!='baseline' and mode=='stale': ev['run_id']='stale-run'\nopen(os.environ['BDK_EVIDENCE_PATH'],'w').write(json.dumps(ev))\n"
+        );
+        let path = dir.join("wrapper.py");
+        fs::write(&path, py).unwrap();
+        vec!["python3".into(), path.to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn strict_missing_evidence_is_insufficient_not_detected() {
+        let dir = tmpdir("strict2");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        let def = MutationDef::new("m1", PathBuf::from("src.txt"), "AA", "Z");
+        let r = run_mutations_strict(
+            &[def],
+            &wrapper_file(&dir, "none"),
+            &dir,
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            r.outcomes[0].state,
+            MutationState::InsufficientEvidence,
+            "{r:?}"
+        );
+        assert!(!r.is_clean_gate());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_stale_evidence_rejected_and_gate_needs_verification() {
+        let dir = tmpdir("strict3");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        // pre-seed stale evidence with wrong run id handled by wrapper overwrite? use exit-code wrapper that writes wrong run
+        let def = MutationDef::new("m1", PathBuf::from("src.txt"), "AA", "Z");
+        let r = run_mutations_strict(
+            &[def],
+            &wrapper_file(&dir, "stale"),
+            &dir,
+            Duration::from_secs(10),
+        );
+        assert_eq!(r.outcomes[0].state, MutationState::InsufficientEvidence);
+        assert!(!r.is_clean_gate());
+        // compat mode can never pass strict gate even when detected
+        let def2 = MutationDef::new("m2", dir.join("src.txt"), "AA", "Z");
+        // baseline for compat direct run uses exit1 detector -> baseline fails; use true-baseline trick: detector exits 1 only on mutant is impossible here, so just check mode flag on a direct run
+        let r2 = run_mutations(&[def2], &sh("exit 1"), &dir, Duration::from_secs(5));
+        assert_eq!(r2.evidence_mode, "exit_code_compat");
+        assert!(!r2.is_clean_gate());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_ids_fail_validation() {
+        let d1 = MutationDef::new("dup", "f", "a", "b");
+        let d2 = MutationDef::new("dup", "f", "a", "b");
+        assert!(validate_defs(&[d1, d2]).unwrap_err().contains("duplicate"));
+        assert!(validate_defs(&[]).is_err());
     }
 }

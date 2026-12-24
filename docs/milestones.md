@@ -15,3 +15,14 @@ evidence requirement can never manufacture a pass.
 Adapters supply concrete ids. Example 3DO adapter data (not core):
 `reset_entry -> dram_init -> os_handoff`, warm-resume milestones
 guarded by the one-shot context contract in `persistence`.
+
+## Round 2: typed evidence (CR-BDK-10..12)
+
+`Predicate` (kind/address/register/detail/run/stream/cpu/sequence)
+and `TypedEvent` with session provenance replace name-only matching.
+Each milestone consumes a distinct witness event after its
+predecessors' witnesses unless `allow_event_reuse(true)` is explicit;
+later occurrences are searched, so repeated events are handled.
+`MilestoneReport` separates `terminal_reached`,
+`required_all_reached`, `contract_compliant`, `evidence_sufficient`
+and `overall_complete`. Empty contracts are rejected.

@@ -44,6 +44,18 @@ enum Command {
         timeout_ms: u64,
         #[arg(long, default_value_t = 1)]
         detector_code: i32,
+        /// Work root holding the target tree (isolated mode copies it).
+        #[arg(long)]
+        work_root: Option<std::path::PathBuf>,
+        /// isolated (default) or direct (opt-in, journaled in-place).
+        #[arg(long, default_value = "isolated")]
+        isolation: String,
+        /// strict (default; detector must emit bound evidence JSON to
+        /// $BDK_EVIDENCE_PATH) or exit-code (legacy, never passes gate).
+        #[arg(long, default_value = "strict")]
+        evidence_mode: String,
+        #[arg(long)]
+        detector_id: Option<String>,
         /// Detector command and args, e.g. -- python3 tools/test.py
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -160,9 +172,14 @@ fn main() {
             id,
             timeout_ms,
             detector_code,
+            work_root,
+            isolation,
+            evidence_mode,
+            detector_id,
             command,
         } => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let root = work_root.unwrap_or_else(|| cwd.clone());
             let mut def = biosdevkit::mutation::MutationDef::new(
                 id.unwrap_or_else(|| "mutation-1".to_string()),
                 target,
@@ -170,12 +187,35 @@ fn main() {
                 replace,
             );
             def.expected_detector_codes = vec![detector_code];
-            let report = biosdevkit::mutation::run_mutations_with_baseline(
-                &[def],
-                &command,
-                &cwd,
-                std::time::Duration::from_millis(timeout_ms),
-            );
+            if let Some(d) = detector_id {
+                def.detector_id = d;
+            }
+            let timeout = std::time::Duration::from_millis(timeout_ms);
+            let report = match (isolation.as_str(), evidence_mode.as_str()) {
+                ("isolated", "strict") => {
+                    biosdevkit::mutation::run_mutations_strict(&[def], &command, &root, timeout)
+                }
+                ("direct", "strict") => biosdevkit::mutation::run_mutations_strict_direct(
+                    &[def],
+                    &command,
+                    &root,
+                    timeout,
+                ),
+                ("direct", "exit-code") => biosdevkit::mutation::run_mutations_with_baseline(
+                    &[def],
+                    &command,
+                    &root,
+                    timeout,
+                ),
+                ("isolated", "exit-code") => {
+                    eprintln!("run-mutation: isolated+exit-code is not a supported combination (use direct+exit-code or strict)");
+                    std::process::exit(2);
+                }
+                _ => {
+                    eprintln!("run-mutation: unknown --isolation/--evidence-mode combination");
+                    std::process::exit(2);
+                }
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report.to_json()).unwrap()
@@ -207,7 +247,7 @@ fn main() {
                         "{}",
                         serde_json::to_string_pretty(&report.to_json()).unwrap()
                     );
-                    std::process::exit(if report.identical() { 0 } else { 1 });
+                    std::process::exit(if report.is_success() { 0 } else { 1 });
                 }
                 Err(e) => {
                     eprintln!("compare-traces failed: {e}");

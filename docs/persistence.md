@@ -20,3 +20,14 @@ contexts cannot be consumed twice or consumed without being set;
 - An unfinished BIOS feature is reported non-compliant; the contract
   is never relaxed to manufacture a pass. An empty event sequence is
   vacuously compliant but `has_evidence()` is false.
+
+## Round 2: data evidence and policy matrix (CR-BDK-03..05)
+
+`SaveData`/`LoadData` carry id, generation, size, digest and result;
+digest/generation/size mismatches are distinct violations
+(`DATA_DIGEST_MISMATCH` etc.). Verdicts: `DATA_VERIFIED` (exact
+read-back match), `EVENT_CONTRACT_COMPLIANT` (order only),
+`NON_COMPLIANT`. `save_bound_to_media` x `load_requires_prior_save`
+matrix is defined in code and table-tested. `to_public_json()` is the
+publication-safe report: media/context identifiers appear only as
+`sha256:<16hex>` digests.

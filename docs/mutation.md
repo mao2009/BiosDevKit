@@ -33,3 +33,32 @@ across processes; the JSON reports merge by `id`.
 ## CLI
 `biosdevkit run-mutation --target FILE --find S --replace S --timeout-ms N -- CMD...`
 prints the JSON report; exit 0 only on a clean-gate DETECTED.
+
+## Round 2 hardening (CR-BDK-06..09)
+
+- **Strict evidence (default)**: the detector must write evidence JSON
+  to `$BDK_EVIDENCE_PATH` binding `schema_version=1`, `run_id`,
+  `mutation_id`, `detector_id`, `target_sha256` (digest of the mutated
+  bytes, supplied via `$BDK_TARGET_SHA256`), `verdict`
+  (`detected|survived|syntax_error|uncaught_exception`) and
+  `completed=true`. Stale, foreign, mismatched or missing evidence is
+  `INSUFFICIENT_EVIDENCE`, never a detection. Exit-code-only mode
+  remains as `exit_code_compat` for harness migration and can never
+  pass `is_clean_gate`.
+- **States** additionally include `SYNTAX_ERROR`, `UNCAUGHT_EXCEPTION`,
+  `LAUNCH_FAILURE`, `ABNORMAL_EXIT`, `INSUFFICIENT_EVIDENCE`.
+- **Process groups (unix)**: detectors run in their own process group;
+  timeouts kill the group, residual descendants after exit are detected
+  via /proc|ps scans, killed, and reported `ABNORMAL_EXIT`. Windows:
+  direct-child kill only (no Job Object without new dependencies) —
+  documented limitation.
+- **Isolation**: `run_mutations_strict` copies the work tree per
+  mutation (symlinks abort as isolation violations), runs the detector
+  there, and discards the copy; the original tree is never mutated by
+  the harness. This is worktree separation, *not* an OS sandbox:
+  a detector writing absolute paths outside the copy is outside this
+  guarantee. Direct in-place mode is opt-in (`run_mutations_strict_direct`,
+  journal file `.bdk-mutation-journal`; a leftover journal blocks runs).
+- **Gate**: requires strict mode, verified baseline, >=1 definition,
+  unique ids, definitions==outcomes 1-1, every outcome DETECTED with
+  verified evidence, no restore/isolation failures.
