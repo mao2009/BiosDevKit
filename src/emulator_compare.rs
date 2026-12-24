@@ -336,7 +336,6 @@ mod tests {
         assert!(r.identical());
         assert_eq!(r.skipped_ignored, 1);
         let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
-        let json = serde_json::to_string(&r.to_json()).unwrap();
         let d = r.first.as_ref().unwrap();
         assert_eq!(d.differing_fields, vec!["<missing>".to_string()]);
         assert_eq!(d.expected_kind.as_deref(), Some("interrupt"));
