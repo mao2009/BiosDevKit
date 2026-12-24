@@ -141,6 +141,8 @@ pub fn run_command_timeout(cmd: &[String], cwd: &Path, timeout: Duration) -> Run
 }
 
 fn kill_grouped(pid: u32, child: &mut std::process::Child) {
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(unix)]
     {
         // Kill members by scanning /proc (Linux) / ps (macOS): sending
@@ -191,6 +193,7 @@ fn kill_grouped(pid: u32, child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+#[cfg(unix)]
 fn group_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -478,6 +481,15 @@ fn classify(
                 _ => unreachable!(),
             },
             EvidenceMode::StrictEvidence => {
+                if let RunOutcome::ExitCode(code) = outcome {
+                    if *code != 0 && !def.expected_detector_codes.contains(code) {
+                        return (
+                            MutationState::Error,
+                            format!("unexpected detector exit {code} in strict mode"),
+                            false,
+                        );
+                    }
+                }
                 let evidence_path = envs
                     .iter()
                     .find(|(k, _)| k == "BDK_EVIDENCE_PATH")
@@ -704,7 +716,10 @@ impl MutationReport {
         if self.baseline_failed || !self.baseline_verified || self.definition_error.is_some() {
             return false;
         }
-        if self.evidence_mode != "strict" || self.isolation_violations > 0 {
+        if self.evidence_mode != "strict"
+            || self.isolation_mode != "isolated"
+            || self.isolation_violations > 0
+        {
             return false;
         }
         if self.outcomes.is_empty() {
@@ -868,7 +883,18 @@ fn run_direct(
             Some("leftover mutation journal".into()),
         );
     }
-    let _ = std::fs::write(&journal, format!("run={run_id}\n"));
+    if let Err(e) = std::fs::write(&journal, format!("run={run_id}\n")) {
+        return report_from(
+            defined_outcomes(defs, "not executed: mutation journal could not be written"),
+            false,
+            false,
+            run_id,
+            mode,
+            "direct",
+            1,
+            Some(format!("journal write failed: {e}")),
+        );
+    }
     let mut baseline_verified = false;
     let baseline_failed = if baseline_first {
         let ok = run_baseline_mode(cmd, cwd, timeout, mode, run_id);
@@ -969,6 +995,20 @@ fn run_isolated(
                 id: def.id.clone(),
                 state: MutationState::Defined,
                 detail: "not executed: prior isolation/restore failure".into(),
+                restore_failed: false,
+                evidence_verified: false,
+            });
+            continue;
+        }
+        if def.target.is_absolute() {
+            isolation_violations += 1;
+            aborted = true;
+            outcomes.push(MutationOutcome {
+                id: def.id.clone(),
+                state: MutationState::Invalid,
+                detail:
+                    "absolute target not allowed in isolated mode; use a work-root-relative path"
+                        .into(),
                 restore_failed: false,
                 evidence_verified: false,
             });
@@ -1430,6 +1470,41 @@ mod tests {
         let r2 = run_mutations(&[def2], &sh("exit 1"), &dir, Duration::from_secs(5));
         assert_eq!(r2.evidence_mode, "exit_code_compat");
         assert!(!r2.is_clean_gate());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_unexpected_exit_code_is_error_even_with_evidence() {
+        let dir = tmpdir("strict7");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        let def = MutationDef::new("m1", PathBuf::from("src.txt"), "AA", "Z");
+        // wrapper: baseline ok (exit 0 + baseline evidence), mutant writes
+        // bound evidence then exits 7
+        let py = "import json,os,sys\nmid=os.environ['BDK_MUTATION_ID']\nev={'schema_version':1,'run_id':os.environ['BDK_RUN_ID'],'mutation_id':mid,'detector_id':'detector','target_sha256':os.environ['BDK_TARGET_SHA256'],'verdict':'survived' if mid=='baseline' else 'detected','completed':True}\nopen(os.environ['BDK_EVIDENCE_PATH'],'w').write(json.dumps(ev))\nsys.exit(0 if mid=='baseline' else 7)\n";
+        let wp = dir.join("w7.py");
+        fs::write(&wp, py).unwrap();
+        let cmd = vec!["python3".into(), wp.to_string_lossy().into_owned()];
+        let r = run_mutations_strict(&[def], &cmd, &dir, Duration::from_secs(10));
+        assert_eq!(r.outcomes[0].state, MutationState::Error, "{r:?}");
+        assert!(!r.is_clean_gate());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_mode_rejects_absolute_targets() {
+        let dir = tmpdir("strictabs");
+        let target = dir.join("src.txt");
+        fs::write(&target, "AA").unwrap();
+        let def = MutationDef::new("m1", target.clone(), "AA", "Z");
+        let r = run_mutations_strict(
+            &[def],
+            &strict_wrapper("detected"),
+            &dir,
+            Duration::from_secs(10),
+        );
+        // baseline copies fine; mutant rejected without touching original
+        assert_eq!(r.outcomes[0].state, MutationState::Invalid, "{r:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
         let _ = fs::remove_dir_all(&dir);
     }
 

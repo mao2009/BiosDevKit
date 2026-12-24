@@ -139,11 +139,6 @@ pub struct PersistenceReport {
     pub final_media: Option<String>,
 }
 
-fn anon_id(raw: &str) -> String {
-    let digest = crate::mutation::sha256_hex(raw.as_bytes());
-    format!("sha256:{}", &digest[..16])
-}
-
 impl PersistenceReport {
     /// Compliant means no violations; it does *not* by itself prove
     /// evidence exists (see `has_evidence`).
@@ -173,7 +168,8 @@ impl PersistenceReport {
             "saves_observed": self.saves_observed,
             "loads_ok": self.loads_ok,
             "loads_data_ok": self.loads_data_ok,
-            "final_media": self.final_media.as_ref().map(|m| anon_id(m)),
+            // final_media omitted entirely: truncated hashes of
+            // low-entropy labels are dictionary-reversible (CR2-PERS-01).
             "violations": self.violations.iter().map(|v| json!({
                 "index": v.index, "kind": v.kind.as_str(),
             })).collect::<Vec<_>>(),
@@ -194,6 +190,10 @@ impl PersistenceReport {
             })).collect::<Vec<_>>(),
         })
     }
+}
+
+fn valid_digest(d: &str) -> bool {
+    d.len() >= 8 && d.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn media_key(m: &Option<String>) -> String {
@@ -283,7 +283,14 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 digest,
                 success,
             } => {
-                saves_observed += 1;
+                if !valid_digest(digest) {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::OperationFailed,
+                        detail: format!("save of '{id}' has malformed digest evidence"),
+                    });
+                    continue;
+                }
                 if !success {
                     violations.push(Violation {
                         index,
@@ -292,6 +299,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                     });
                 } else {
                     saves.insert(media_key(media));
+                    saves_observed += 1;
                     records.insert(
                         (eff_key(contract, media), id.clone()),
                         (*generation, *size, digest.to_ascii_lowercase()),
@@ -306,6 +314,14 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 digest,
                 success,
             } => {
+                if !valid_digest(digest) {
+                    violations.push(Violation {
+                        index,
+                        kind: ViolationKind::OperationFailed,
+                        detail: format!("load of '{id}' has malformed digest evidence"),
+                    });
+                    continue;
+                }
                 if !success {
                     violations.push(Violation {
                         index,
@@ -622,16 +638,16 @@ mod tests {
         let ok = evaluate(
             &c,
             &[
-                save_data(None, 3, 64, "ab12"),
-                load_data(None, 3, 64, "AB12"),
+                save_data(None, 3, 64, "ab123456"),
+                load_data(None, 3, 64, "AB123456"),
             ],
         );
         assert_eq!(ok.verdict(), PersistVerdict::DataVerified, "{ok:?}");
         let bad_digest = evaluate(
             &c,
             &[
-                save_data(None, 3, 64, "ab12"),
-                load_data(None, 3, 64, "ffff"),
+                save_data(None, 3, 64, "ab123456"),
+                load_data(None, 3, 64, "ffffffff"),
             ],
         );
         assert_eq!(
@@ -642,8 +658,8 @@ mod tests {
         let bad_gen = evaluate(
             &c,
             &[
-                save_data(None, 3, 64, "ab12"),
-                load_data(None, 2, 64, "ab12"),
+                save_data(None, 3, 64, "ab123456"),
+                load_data(None, 2, 64, "ab123456"),
             ],
         );
         assert_eq!(
@@ -653,8 +669,8 @@ mod tests {
         let bad_size = evaluate(
             &c,
             &[
-                save_data(None, 3, 64, "ab12"),
-                load_data(None, 3, 32, "ab12"),
+                save_data(None, 3, 64, "ab123456"),
+                load_data(None, 3, 32, "ab123456"),
             ],
         );
         assert_eq!(bad_size.violations[0].kind, ViolationKind::DataSizeMismatch);
@@ -672,8 +688,8 @@ mod tests {
                 true,
                 true,
                 &[
-                    save_data(Some("disc-a"), 1, 8, "d1"),
-                    load_data(Some("disc-b"), 1, 8, "d1"),
+                    save_data(Some("disc-a"), 1, 8, "d1111111"),
+                    load_data(Some("disc-b"), 1, 8, "d1111111"),
                 ],
                 false,
             ),
@@ -682,34 +698,49 @@ mod tests {
                 true,
                 false,
                 &[
-                    save_data(Some("disc-a"), 1, 8, "d1"),
-                    load_data(Some("disc-b"), 1, 8, "d1"),
+                    save_data(Some("disc-a"), 1, 8, "d1111111"),
+                    load_data(Some("disc-b"), 1, 8, "d1111111"),
                 ],
                 false,
             ),
             // bound=T requires=F: empty store load allowed
-            (true, false, &[load_data(Some("disc-b"), 1, 8, "d1")], true),
+            (
+                true,
+                false,
+                &[load_data(Some("disc-b"), 1, 8, "d1111111")],
+                true,
+            ),
             // bound=F requires=T: other-media save satisfies but data must match
             (
                 false,
                 true,
                 &[
-                    save_data(Some("disc-a"), 1, 8, "d1"),
-                    load_data(Some("disc-b"), 1, 8, "d1"),
+                    save_data(Some("disc-a"), 1, 8, "d1111111"),
+                    load_data(Some("disc-b"), 1, 8, "d1111111"),
                 ],
                 true,
             ),
             // bound=F requires=T: no save at all violates
-            (false, true, &[load_data(Some("disc-b"), 1, 8, "d1")], false),
+            (
+                false,
+                true,
+                &[load_data(Some("disc-b"), 1, 8, "d1111111")],
+                false,
+            ),
             // bound=F requires=F: load with no save allowed
-            (false, false, &[load_data(Some("disc-b"), 1, 8, "d1")], true),
+            (
+                false,
+                false,
+                &[load_data(Some("disc-b"), 1, 8, "d1111111")],
+                true,
+            ),
             // bound=T requires=T: exact data round-trip ok
             (
                 true,
                 true,
                 &[
-                    save_data(Some("disc-a"), 7, 8, "d1"),
-                    load_data(Some("disc-a"), 7, 8, "d1"),
+                    save_data(Some("disc-a"), 7, 8, "d1111111"),
+                    load_data(Some("disc-a"), 7, 8, "d1111111"),
                 ],
                 true,
             ),
@@ -731,7 +762,7 @@ mod tests {
 
     #[test]
     fn failed_operations_are_violations() {
-        let mut failed_save = save_data(None, 1, 8, "d1");
+        let mut failed_save = save_data(None, 1, 8, "d1111111");
         if let PersistEvent::SaveData { success, .. } = &mut failed_save {
             *success = false;
         }
@@ -745,22 +776,19 @@ mod tests {
             PersistEvent::DiscSwap {
                 media: "SecretDisc-XYZ".into(),
             },
-            save_data(Some("SecretDisc-XYZ"), 1, 8, "d1"),
+            save_data(Some("SecretDisc-XYZ"), 1, 8, "d1111111"),
             load_data(Some("SecretDisc-XYZ"), 1, 8, "WRONG"),
         ];
         let r = evaluate(&PersistContract::default(), &seq);
         let pub_text = serde_json::to_string(&r.to_public_json()).unwrap();
         assert!(!pub_text.contains("SecretDisc"), "leaked: {pub_text}");
         assert!(!pub_text.contains("disc:SecretDisc"), "leaked: {pub_text}");
-        assert!(pub_text.contains("sha256:"));
+        assert!(!pub_text.contains("final_media"));
         // different media hash differently (collision sanity)
         let seq2 = vec![PersistEvent::DiscSwap {
             media: "OtherDisc".into(),
         }];
         let r2 = evaluate(&PersistContract::default(), &seq2);
-        assert_ne!(
-            r.to_public_json()["final_media"],
-            r2.to_public_json()["final_media"]
-        );
+        assert!(r2.to_public_json().get("final_media").is_none());
     }
 }

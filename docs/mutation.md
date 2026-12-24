@@ -62,3 +62,9 @@ prints the JSON report; exit 0 only on a clean-gate DETECTED.
 - **Gate**: requires strict mode, verified baseline, >=1 definition,
   unique ids, definitions==outcomes 1-1, every outcome DETECTED with
   verified evidence, no restore/isolation failures.
+- Wrappers must scrub `BDK_*` environment variables before invoking
+  code under test; evidence secrets inherit to descendants otherwise
+  (CR2-MUT-03). Run ids include a random component.
+- Direct-strict reports cannot pass `is_clean_gate` (isolated mode is
+  required); hand-built reports are not trusted — use
+  `validate_against(defs)` for runner-produced reports.

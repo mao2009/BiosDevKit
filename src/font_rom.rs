@@ -132,13 +132,20 @@ impl GlyphLayout {
                 self.glyph_count
             ));
         }
-        self.base_offset
+        let offset = self
+            .base_offset
             .checked_add(
                 u64::from(index)
                     .checked_mul(self.glyph_stride_bytes()?)
                     .ok_or("offset overflow")?,
             )
-            .ok_or_else(|| "offset overflow".to_string())
+            .ok_or_else(|| "offset overflow".to_string())?;
+        if offset > MAX_ROM_BYTES {
+            return Err(format!(
+                "glyph offset {offset} exceeds ROM limit {MAX_ROM_BYTES}"
+            ));
+        }
+        Ok(offset)
     }
     pub fn rom_size(&self) -> Result<u64, String> {
         self.validate()?;

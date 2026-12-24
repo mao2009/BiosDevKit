@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MilestoneDef {
     pub id: String,
-    /// All must be observed for the milestone to be reached.
+    /// Event kinds that must all hold on the single witness event
+    /// for the milestone to be reached (CR2-MILE-03).
     pub requires: Vec<String>,
     /// None may be observed.
     pub forbids: Vec<String>,
@@ -352,8 +353,13 @@ pub fn evaluate_typed(
             .iter()
             .enumerate()
             .find(|(idx, ev)| {
-                (min_idx.is_none_or(|m| *idx > m))
-                    && (d.allow_event_reuse || !used.contains(idx))
+                (min_idx.is_none_or(|m| {
+                    if d.allow_event_reuse {
+                        *idx >= m
+                    } else {
+                        *idx > m
+                    }
+                })) && (d.allow_event_reuse || !used.contains(idx))
                     && preds.iter().all(|p| p.matches(ev))
             })
             .map(|(idx, _)| idx);
@@ -375,7 +381,7 @@ pub fn evaluate_typed(
             (MilestoneStatus::NotReached, pred_not_reached.clone())
         };
         if let Some(w) = witness {
-            if status == MilestoneStatus::Reached && !d.allow_event_reuse {
+            if !d.allow_event_reuse {
                 used.insert(w);
             }
         }
@@ -645,11 +651,9 @@ mod tests {
                 .after(&["a"])
                 .allow_event_reuse(true),
         ];
-        // strict temporal order still applies: b needs an event after a's
-        // witness unless reuse also relaxes order (it does not), so this
-        // remains violated; document via assertion.
+        // Explicit reuse allows sharing the predecessor's witness event.
         let r = evaluate_typed(&defs2, &[TypedEvent::kind_only("e")]).unwrap();
-        assert_eq!(r.results[1].status, MilestoneStatus::Violated);
+        assert_eq!(r.results[1].status, MilestoneStatus::Reached);
     }
 
     #[test]
@@ -663,6 +667,30 @@ mod tests {
         let ev = evts(&["y", "x", "y"]);
         let report = evaluate(&defs, &ev).unwrap();
         assert!(report.iter().all(|r| r.status == MilestoneStatus::Reached));
+    }
+
+    #[test]
+    fn witness_consumed_even_when_milestone_violated() {
+        // CR2-MILE-01: a violated milestone still consumes its witness.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["e"]).forbids(&["f"]),
+            MilestoneDef::new("t").requires(&["e"]),
+        ];
+        let ev = vec![TypedEvent::kind_only("e"), TypedEvent::kind_only("f")];
+        let r = evaluate_typed(&defs, &ev).unwrap();
+        assert_eq!(r.results[0].status, MilestoneStatus::Violated);
+        assert_eq!(r.results[0].witness, Some(0));
+        assert_ne!(r.results[1].witness, Some(0));
+        // evidence exists but is already consumed: not lawfully assignable
+        assert_eq!(r.results[1].status, MilestoneStatus::Violated);
+    }
+
+    #[test]
+    fn requires_must_hold_on_single_witness_event() {
+        // CR2-MILE-03 pinned semantics: distinct events do not combine.
+        let defs = vec![MilestoneDef::new("m").requires(&["a", "b"])];
+        let r = evaluate(&defs, &evts(&["a", "b"])).unwrap();
+        assert_eq!(r[0].status, MilestoneStatus::NotReached);
     }
 
     #[test]

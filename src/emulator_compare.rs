@@ -159,7 +159,7 @@ fn differing_fields(a: &Value, b: &Value, include_nondet_marker: bool) -> Vec<St
         // policy ignores nondeterministic events (R1-09)
         (include_nondet_marker || k != "nondeterministic") && x != y
     });
-    if let Some(k) = det_keys.iter().next() {
+    for k in det_keys.iter().take(8) {
         out.push(format!("details.{}", safe_key(k)));
     }
     out
@@ -236,9 +236,10 @@ pub fn compare(
         compared_events: 0,
         skipped_nondeterministic: 0,
         skipped_ignored: 0,
-        lanes_compared: lane_keys.len(),
+        lanes_compared: 0,
     };
     for (lane_index, key) in lane_keys.iter().enumerate() {
+        report.lanes_compared += 1;
         let empty: Vec<Value> = Vec::new();
         let (le, re) = (
             left.get(key).unwrap_or(&empty),
