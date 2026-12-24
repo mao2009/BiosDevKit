@@ -253,6 +253,14 @@ pub fn compare(
     let mut lane_keys: Vec<LaneKey> = left.keys().chain(right.keys()).cloned().collect();
     lane_keys.sort();
     lane_keys.dedup();
+    // R5-03: check lane presence before policy filtering. A lane
+    // present on only one side whose events would all be filtered away
+    // must not be hidden by the policy (the verdict contract says a
+    // one-sided lane is INSUFFICIENT_EVIDENCE, never success). Record
+    // the condition and still compare shared lanes so a concrete
+    // divergence on a shared lane is never masked. No lane identifier
+    // is echoed.
+    let mut one_sided_lane = false;
     let mut report = EmulatorCompareReport {
         verdict: CompareVerdict::InsufficientEvidence,
         first: None,
@@ -262,12 +270,12 @@ pub fn compare(
         lanes_compared: 0,
     };
     for (lane_index, key) in lane_keys.iter().enumerate() {
+        if !left.contains_key(key) || !right.contains_key(key) {
+            one_sided_lane = true;
+            continue;
+        }
         report.lanes_compared += 1;
-        let empty: Vec<Value> = Vec::new();
-        let (le, re) = (
-            left.get(key).unwrap_or(&empty),
-            right.get(key).unwrap_or(&empty),
-        );
+        let (le, re) = (left.get(key).unwrap(), right.get(key).unwrap());
         let lf = filtered(
             le,
             policy,
@@ -313,7 +321,7 @@ pub fn compare(
             return Ok(report);
         }
     }
-    report.verdict = if report.compared_events == 0 {
+    report.verdict = if report.compared_events == 0 || one_sided_lane {
         CompareVerdict::InsufficientEvidence
     } else if report.skipped_nondeterministic > 0 || report.skipped_ignored > 0 {
         CompareVerdict::IdenticalUnderPolicy
@@ -536,5 +544,116 @@ mod tests {
 
     fn ev2(seq: u64, kind: &str, extra: &str, run: &str) -> String {
         format!("{{\"schema_version\":1,\"sequence\":{seq},\"run_id\":\"{run}\",\"stream_id\":\"s\",\"cpu\":\"arm60\",\"event\":\"{kind}\",\"registers\":{{}}{extra}}}")
+    }
+
+    fn ev_lane(seq: u64, stream: &str, kind: &str, extra: &str) -> String {
+        format!("{{\"schema_version\":1,\"sequence\":{seq},\"run_id\":\"r1\",\"stream_id\":\"{stream}\",\"cpu\":\"arm60\",\"event\":\"{kind}\",\"registers\":{{}}{extra}}}")
+    }
+
+    #[test]
+    fn filtered_away_expected_only_lane_is_insufficient() {
+        // R5-03: a lane present only on the expected side must not be
+        // hidden when policy filters away all of its events.
+        let policy = ComparePolicy {
+            ignore_nondeterministic: false,
+            ignored_kinds: vec!["interrupt".into()],
+        };
+        let shared = ev_lane(1, "s", "bios_call", "");
+        let expected = join(&[
+            shared.clone(),
+            ev_lane(2, "private-expected-lane", "interrupt", ""),
+        ]);
+        let r = compare(&expected, &shared, &policy).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::InsufficientEvidence, "{r:?}");
+        assert!(!r.is_success());
+        assert!(!serde_json::to_string(&r.to_json())
+            .unwrap()
+            .contains("private-expected-lane"));
+    }
+
+    #[test]
+    fn filtered_away_actual_only_lane_is_insufficient() {
+        // R5-03: same rule on the actual-only side, via the
+        // nondeterministic filter.
+        let policy = ComparePolicy {
+            ignore_nondeterministic: true,
+            ignored_kinds: vec![],
+        };
+        let shared = ev_lane(1, "s", "bios_call", "");
+        let actual = join(&[
+            shared.clone(),
+            ev_lane(
+                2,
+                "private-actual-lane",
+                "device_event",
+                ",\"details\":{\"nondeterministic\":true}",
+            ),
+        ]);
+        let r = compare(&shared, &actual, &policy).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::InsufficientEvidence, "{r:?}");
+        assert!(!r.is_success());
+        assert!(!serde_json::to_string(&r.to_json())
+            .unwrap()
+            .contains("private-actual-lane"));
+    }
+
+    #[test]
+    fn both_sides_filtered_lane_stays_identical_under_policy() {
+        // R5-03 preservation: both sides carry the same lane and all
+        // of its events are filtered by policy -> still a success.
+        let policy = ComparePolicy {
+            ignore_nondeterministic: true,
+            ignored_kinds: vec!["interrupt".into()],
+        };
+        let t = join(&[
+            ev_lane(1, "s", "bios_call", ""),
+            ev_lane(
+                2,
+                "filtered-both",
+                "device_event",
+                ",\"details\":{\"nondeterministic\":true}",
+            ),
+            ev_lane(3, "filtered-both", "interrupt", ""),
+        ]);
+        let r = compare(&t, &t, &policy).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::IdenticalUnderPolicy);
+        assert!(r.is_success());
+        assert_eq!(r.compared_events, 1);
+        assert_eq!(r.skipped_nondeterministic, 2);
+        assert_eq!(r.skipped_ignored, 2);
+    }
+
+    #[test]
+    fn shared_divergence_survives_missing_filtered_lane() {
+        // R5-03: a one-sided lane (even if policy would filter all of
+        // its events away) forces INSUFFICIENT_EVIDENCE only when no
+        // shared lane diverges. Check both sorted orderings and both
+        // sides for the one-sided lane; no lane identifier is echoed.
+        let policy = ComparePolicy {
+            ignore_nondeterministic: false,
+            ignored_kinds: vec!["interrupt".into()],
+        };
+        for (side_lane, lane_index, on_expected) in [
+            ("a-private", 1, true),
+            ("z-private", 0, true),
+            ("a-private", 1, false),
+            ("z-private", 0, false),
+        ] {
+            let shared_e = ev_lane(1, "s", "bios_call", ",\"address\":\"0x10\"");
+            let shared_a = ev_lane(1, "s", "bios_call", ",\"address\":\"0x20\"");
+            let one_sided = ev_lane(2, side_lane, "interrupt", "");
+            let (expected, actual) = if on_expected {
+                (join(&[shared_e, one_sided]), shared_a)
+            } else {
+                (shared_e, join(&[shared_a, one_sided]))
+            };
+            let r = compare(&expected, &actual, &policy).unwrap();
+            assert_eq!(r.verdict, CompareVerdict::Diverged, "{r:?}");
+            let d = r.first.as_ref().expect("divergence");
+            assert_eq!(d.lane_index, lane_index);
+            assert_eq!(d.differing_fields, vec!["address".to_string()]);
+            let json = serde_json::to_string(&r.to_json()).unwrap();
+            assert!(!json.contains(side_lane), "{json}");
+        }
     }
 }
