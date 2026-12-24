@@ -18,6 +18,7 @@
 //! cannot run in parallel safely; parallelism is only sound for callers
 //! whose mutations target disjoint files (see docs/mutation.md).
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
