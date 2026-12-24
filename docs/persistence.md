@@ -25,8 +25,9 @@ contexts cannot be consumed twice or consumed without being set;
 
 `SaveData`/`LoadData` carry id, generation, size, digest and result;
 digest/generation/size mismatches are distinct violations
-(`DATA_DIGEST_MISMATCH` etc.). Verdicts: `DATA_VERIFIED` (exact
-read-back match), `EVENT_CONTRACT_COMPLIANT` (order only),
+(`DATA_DIGEST_MISMATCH` etc.). Verdicts: `DATA_VERIFIED` (matching
+full 64-hex SHA-256 digests supplied by the event producer on save and
+load; see Round 4), `EVENT_CONTRACT_COMPLIANT` (order only),
 `NON_COMPLIANT`. `save_bound_to_media` x `load_requires_prior_save`
 matrix is defined in code and table-tested. `to_public_json()` is the
 publication-safe report: media/context identifiers appear only as
@@ -42,3 +43,35 @@ produces `DATA_VERIFIED`. With no evidence events at all the
 verdict is `INSUFFICIENT_EVIDENCE` (distinct from both
 `EVENT_CONTRACT_COMPLIANT` with evidence and `DATA_VERIFIED`);
 `is_compliant()` remains the separate no-violations notion.
+
+## Round 4: data-verification trust boundary and API compatibility (CR-BDK-R4-04/05)
+
+**What `DATA_VERIFIED` means.** `SaveData`/`LoadData` carry a `digest` string
+supplied by the event producer. `evaluate()` compares those producer-supplied
+digests (along with generation and size) between the recorded save and load;
+BiosDevKit does **not** read the saved/loaded data bytes or independently hash
+actual data. `DATA_VERIFIED` therefore means: a load matched its save on
+generation, size, and a full 64-hex SHA-256 digest supplied by **trusted event
+producers** (e.g. the harness/emulator that actually measured the read-back
+bytes). It is not independent recomputation of data hashes, nor producer
+authentication or attestation; unfounded producer-supplied digests can reach
+`DATA_VERIFIED`. Independent streaming SHA-256 verification over artifact files
+is a separate facility (`artifacts::verify`, see `docs/artifacts.md`).
+
+**Shortened-digest downgrade contract (unchanged).** Shape-valid truncated
+digests (`>= 8` hex) remain ingestible events and may match a save, counting as
+an observed load (`loads_ok`), but they never increment `loads_data_ok` and
+never produce `DATA_VERIFIED` unless **both** save and load digests are full
+64-hex SHA-256 strings (case-insensitive comparison). With no other violations
+that yields `EVENT_CONTRACT_COMPLIANT`; malformed digests (`< 8` hex or non-hex)
+are `OPERATION_FAILED` violations and hence `NON_COMPLIANT`; no evidence events
+at all gives `INSUFFICIENT_EVIDENCE` (distinct from `EVENT_CONTRACT_COMPLIANT`;
+`is_compliant()` remains the separate no-violations notion).
+
+**API compatibility.** `PersistVerdict::InsufficientEvidence` (R3-09) and
+`mutation::RunOutcome::ResidualInspectionFailed(String)` (R3-06) are newly added
+public enum variants on enums that are not `#[non_exhaustive]`. This is a
+source-level breaking change for external crates with exhaustive `match`es, so
+any claim of "no API break" is incorrect; see `README.md` ("Public API
+compatibility") for the required downstream action and the in-repo consumer
+status (no in-repo edits needed).

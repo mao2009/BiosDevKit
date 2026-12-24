@@ -52,7 +52,12 @@ prints the JSON report; exit 0 only on a clean-gate DETECTED.
   via /proc|ps scans, killed, and reported `ABNORMAL_EXIT`. If the
   residual scan itself cannot run (spawn/exit failure), the outcome is
   fail-closed `ABNORMAL_EXIT` ("residual inspection failed"), never a
-  silent "no residual" (R3-06). Windows: direct-child kill only (no Job
+  silent "no residual" (R3-06). On Linux, any non-`ENOENT` error while
+  iterating `/proc` or reading `/proc/<pid>/stat` (e.g. `EACCES`,
+  `EISDIR`) is likewise fail-closed `ABNORMAL_EXIT`; `ENOENT` from a
+  process exiting between `read_dir` and `stat` is tolerated as a normal
+  race. `TIMEOUT` and `ResidualProcesses` classifications are unchanged
+  (R4). Windows: direct-child kill only (no Job
   Object without new dependencies) — **no process-tree or residual
   guarantee on Windows**; strict quality there rests on the direct
   child only (R3-07).

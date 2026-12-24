@@ -38,3 +38,22 @@ and `overall_complete`. Empty contracts are rejected.
   definition order (declaration order does not matter). This is not
   a global optimum solver; a lawful assignment it misses is a
   false negative, never a false completion.
+
+## Round 4 notes (CR-BDK-R4-01/R4-02)
+
+- **One effective session**: all `after` predecessors must agree on at
+  most one non-empty `run_id`. A single effective session constraint is
+  propagated along the chain and recorded as `session_run_id` on each
+  `MilestoneResult`. An empty `run_id` (legacy kind-only event) is
+  compatible but never resets the inherited session, so
+  `A(run-1) -> B(empty) -> C(run-2)` cannot complete. Mixed predecessor
+  sessions are a `<session-conflict>` violation, even when
+  `allow_event_reuse(true)` is set.
+- **Completion scope**: `overall_complete` additionally requires all
+  required milestones to belong to that one session, so independent
+  milestones cannot aggregate evidence across sessions. All-empty legacy
+  IDs remain mutually compatible; event-order, witness-consumption and
+  reuse rules are unchanged.
+- **API note**: `MilestoneResult::session_run_id` is a new public field; external
+  struct literals and exhaustive destructuring patterns must account for it
+  (or use `..` in patterns).
