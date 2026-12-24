@@ -31,6 +31,32 @@ biosdevkit doctor [path]   # read-only check: 0 ok, 1 missing, 2 unsupported
 unchanged (idempotent re-run), never overwrites files, and embeds no media.
 `doctor` never installs packages and never runs `sudo`.
 
+## Public API compatibility (Round 3 -> Round 4)
+
+The Round 3 evidence-hardening changes are **source-level breaking changes** for
+external Rust consumers; any "no API break" or "additive-only" claim is
+incorrect:
+
+- `biosdevkit::mutation::RunOutcome` gained `ResidualInspectionFailed(String)`
+  (fail-closed residual-inspection failure, R3-06).
+- `biosdevkit::persistence::PersistVerdict` gained `InsufficientEvidence`
+  (no evidence events, R3-09).
+- Round 4 also adds the public `MilestoneResult::session_run_id` field to
+  preserve effective session provenance through legacy empty-run events. This
+  breaks external `MilestoneResult` struct literals/destructuring patterns
+  that enumerate every field.
+
+Neither enum is `#[non_exhaustive]`, so downstream `match` expressions that
+enumerate all variants without a wildcard arm fail to compile. Add explicit
+arms for the new variants (or a fail-closed `_` arm) when upgrading; do not
+fold them into a success/clean path. Consumers constructing/destructuring
+`MilestoneResult` must likewise account for `session_run_id` (or use `..` in
+patterns). All in-repo consumers already handle both enum variants
+(`src/mutation.rs::classify`, `src/persistence.rs::PersistVerdict::as_str`);
+other call sites use `as_str()`, equality, or JSON verdict strings, so **no
+in-repo consumer edits are required**. See `docs/mutation.md`,
+`docs/persistence.md`, and `docs/milestones.md` for the semantics.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Prefer one focused issue and one draft PR per change; test and review before merging.
