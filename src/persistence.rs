@@ -164,8 +164,9 @@ impl PersistenceReport {
             PersistVerdict::EventContractCompliant
         }
     }
-    /// Publication-safe report (CR-BDK-05): no raw media ids, context
-    /// ids, file names or details. Identifiers are one-way digests.
+    /// Publication-safe report (CR-BDK-05): identifiers (media ids,
+    /// context ids, file names) and violation details are omitted
+    /// entirely; only structural verdicts and violation kinds remain.
     pub fn to_public_json(&self) -> Value {
         json!({
             "schema": "biosdevkit-persistence-public-v1",
@@ -381,17 +382,28 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                         }
                     }
                     None => {
-                        if contract.save_bound_to_media && !records.is_empty() {
+                        // Media binding concerns which media holds a
+                        // save of *this id*, not whether any unrelated
+                        // record exists. LOAD_WRONG_MEDIA requires the
+                        // same id to exist on other media; an id absent
+                        // everywhere is a missing save (or an allowed
+                        // observed load when no prior save is required).
+                        // With save_bound_to_media=false, media-unbound
+                        // same-id matching above already covers saved ids.
+                        let same_id_on_other_media = contract.save_bound_to_media
+                            && records
+                                .keys()
+                                .any(|(k, rec_id)| rec_id == id && k != &key.0);
+                        if same_id_on_other_media {
                             violations.push(Violation {
                                 index,
                                 kind: ViolationKind::LoadWrongMedia,
                                 detail: format!("data load of '{id}' from wrong media"),
                             });
                         } else if contract.load_requires_prior_save {
-                            let kind = ViolationKind::LoadWithoutSave;
                             violations.push(Violation {
                                 index,
-                                kind,
+                                kind: ViolationKind::LoadWithoutSave,
                                 detail: format!("data load of '{id}' with no matching save"),
                             });
                         } else {
@@ -812,6 +824,310 @@ mod tests {
         }
         let r = evaluate(&PersistContract::default(), &[failed_save]);
         assert_eq!(r.violations[0].kind, ViolationKind::OperationFailed);
+    }
+
+    fn data_ev(media: Option<&str>, id: &str, digest: &str) -> PersistEvent {
+        PersistEvent::SaveData {
+            media: media.map(String::from),
+            id: id.into(),
+            generation: 7,
+            size: 64,
+            digest: digest.into(),
+            success: true,
+        }
+    }
+
+    /// Round-5 R5-02: `LoadWrongMedia` requires the same id to exist as
+    /// a record on other media, never merely an unrelated save elsewhere.
+    /// Absent ids are `LoadWithoutSave` (or allowed when no prior save
+    /// is required). Full matrix over save/load media+id combinations
+    /// and all four `save_bound_to_media` x `load_requires_prior_save`
+    /// flags.
+    #[test]
+    fn data_load_matching_policy_matrix() {
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Verified,
+            Allowed,
+            WrongMedia,
+            WithoutSave,
+        }
+        type Case<'a> = (
+            &'a str,
+            &'a [(Option<&'a str>, &'a str)],
+            Option<&'a str>,
+            &'a str,
+            [Expect; 4],
+        );
+        let full = d64("ab123456");
+        // Expected outcomes in flag order (T,T), (T,F), (F,T), (F,F).
+        let cases: &[Case<'_>] = &[
+            (
+                "same media / same id",
+                &[(Some("disc-a"), "slot1")],
+                Some("disc-a"),
+                "slot1",
+                [Expect::Verified; 4],
+            ),
+            (
+                "same media / different id",
+                &[(Some("disc-a"), "slot1")],
+                Some("disc-a"),
+                "slot2",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+            (
+                "different media / same id",
+                &[(Some("disc-a"), "slot1")],
+                Some("disc-b"),
+                "slot1",
+                [
+                    Expect::WrongMedia,
+                    Expect::WrongMedia,
+                    Expect::Verified,
+                    Expect::Verified,
+                ],
+            ),
+            (
+                "different media / different id (save-id/media conflation)",
+                &[(Some("disc-a"), "slot1")],
+                Some("disc-b"),
+                "slot2",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+            (
+                "no save record / disc",
+                &[],
+                Some("disc-b"),
+                "slot1",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+            (
+                "internal NVRAM save / disc load",
+                &[(None, "slot1")],
+                Some("disc-a"),
+                "slot1",
+                [
+                    Expect::WrongMedia,
+                    Expect::WrongMedia,
+                    Expect::Verified,
+                    Expect::Verified,
+                ],
+            ),
+            (
+                "disc save / internal NVRAM load",
+                &[(Some("disc-a"), "slot1")],
+                None,
+                "slot1",
+                [
+                    Expect::WrongMedia,
+                    Expect::WrongMedia,
+                    Expect::Verified,
+                    Expect::Verified,
+                ],
+            ),
+            (
+                "internal NVRAM save / NVRAM load",
+                &[(None, "slot1")],
+                None,
+                "slot1",
+                [Expect::Verified; 4],
+            ),
+            (
+                "internal NVRAM save / NVRAM wrong id",
+                &[(None, "slot1")],
+                None,
+                "slot2",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+            (
+                "unrelated saves on both media / target-media absent id",
+                &[(Some("disc-a"), "slot1"), (Some("disc-b"), "slot2")],
+                Some("disc-a"),
+                "slot3",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+            (
+                "multi-record exact match on target media",
+                &[(Some("disc-a"), "slot1"), (Some("disc-b"), "slot2")],
+                Some("disc-a"),
+                "slot1",
+                [Expect::Verified; 4],
+            ),
+            (
+                "same id on other media / unrelated save on load media",
+                &[(Some("disc-a"), "slot1"), (Some("disc-b"), "slot2")],
+                Some("disc-a"),
+                "slot2",
+                [
+                    Expect::WrongMedia,
+                    Expect::WrongMedia,
+                    Expect::Verified,
+                    Expect::Verified,
+                ],
+            ),
+            (
+                "unrelated ids across both media",
+                &[(Some("disc-a"), "slot1"), (Some("disc-b"), "slot2")],
+                Some("disc-b"),
+                "slot3",
+                [
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                    Expect::WithoutSave,
+                    Expect::Allowed,
+                ],
+            ),
+        ];
+        let flags = [(true, true), (true, false), (false, true), (false, false)];
+        for (label, saves, load_media, load_id, expected) in cases {
+            for (i, &(bound, requires)) in flags.iter().enumerate() {
+                let c = PersistContract {
+                    save_bound_to_media: bound,
+                    load_requires_prior_save: requires,
+                    ..Default::default()
+                };
+                let mut events: Vec<PersistEvent> =
+                    saves.iter().map(|(m, id)| data_ev(*m, id, &full)).collect();
+                events.push(PersistEvent::LoadData {
+                    media: load_media.map(String::from),
+                    id: (*load_id).into(),
+                    generation: 7,
+                    size: 64,
+                    digest: full.clone(),
+                    success: true,
+                });
+                let r = evaluate(&c, &events);
+                let (kind, verdict, loads_ok, loads_data_ok) = match expected[i] {
+                    Expect::Verified => (None, PersistVerdict::DataVerified, 1, 1),
+                    Expect::Allowed => (None, PersistVerdict::EventContractCompliant, 1, 0),
+                    Expect::WrongMedia => (
+                        Some(ViolationKind::LoadWrongMedia),
+                        PersistVerdict::NonCompliant,
+                        0,
+                        0,
+                    ),
+                    Expect::WithoutSave => (
+                        Some(ViolationKind::LoadWithoutSave),
+                        PersistVerdict::NonCompliant,
+                        0,
+                        0,
+                    ),
+                };
+                assert_eq!(
+                    r.verdict(),
+                    verdict,
+                    "{label} bound={bound} requires={requires}: {r:?}"
+                );
+                assert_eq!(
+                    r.loads_ok, loads_ok,
+                    "{label} bound={bound} requires={requires}"
+                );
+                assert_eq!(
+                    r.loads_data_ok, loads_data_ok,
+                    "{label} bound={bound} requires={requires}"
+                );
+                assert_eq!(
+                    r.violations.iter().map(|v| v.kind).collect::<Vec<_>>(),
+                    kind.into_iter().collect::<Vec<_>>(),
+                    "{label} bound={bound} requires={requires}: {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn data_evidence_downgrade_and_mismatches_preserved_under_all_flags() {
+        let flags = [(true, true), (true, false), (false, true), (false, false)];
+        let full = d64("ab123456");
+        for (bound, requires) in flags {
+            let c = PersistContract {
+                save_bound_to_media: bound,
+                load_requires_prior_save: requires,
+                ..Default::default()
+            };
+            // Short digest match: observed load, never DATA_VERIFIED.
+            let short = evaluate(
+                &c,
+                &[
+                    data_ev(Some("disc-a"), "slot1", "ab123456"),
+                    PersistEvent::LoadData {
+                        media: Some("disc-a".into()),
+                        id: "slot1".into(),
+                        generation: 7,
+                        size: 64,
+                        digest: "AB123456".into(),
+                        success: true,
+                    },
+                ],
+            );
+            assert_eq!(
+                short.verdict(),
+                PersistVerdict::EventContractCompliant,
+                "{short:?}"
+            );
+            assert_eq!(short.loads_data_ok, 0);
+            assert_eq!(short.loads_ok, 1);
+
+            // Generation / size / digest mismatch checks remain distinct.
+            for (bad_gen, bad_size, digest, kind) in [
+                (6, 64, full.as_str(), ViolationKind::DataGenerationMismatch),
+                (7, 32, full.as_str(), ViolationKind::DataSizeMismatch),
+                (
+                    7,
+                    64,
+                    d64("ffffffff").as_str(),
+                    ViolationKind::DataDigestMismatch,
+                ),
+            ] {
+                let r = evaluate(
+                    &c,
+                    &[
+                        data_ev(Some("disc-a"), "slot1", &full),
+                        PersistEvent::LoadData {
+                            media: Some("disc-a".into()),
+                            id: "slot1".into(),
+                            generation: bad_gen,
+                            size: bad_size,
+                            digest: digest.into(),
+                            success: true,
+                        },
+                    ],
+                );
+                assert_eq!(
+                    r.violations.iter().map(|v| v.kind).collect::<Vec<_>>(),
+                    vec![kind],
+                    "bound={bound} requires={requires}: {r:?}"
+                );
+                assert_eq!(r.verdict(), PersistVerdict::NonCompliant);
+                assert_eq!(r.loads_data_ok, 0);
+            }
+        }
     }
 
     #[test]

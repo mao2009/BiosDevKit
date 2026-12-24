@@ -30,8 +30,11 @@ full 64-hex SHA-256 digests supplied by the event producer on save and
 load; see Round 4), `EVENT_CONTRACT_COMPLIANT` (order only),
 `NON_COMPLIANT`. `save_bound_to_media` x `load_requires_prior_save`
 matrix is defined in code and table-tested. `to_public_json()` is the
-publication-safe report: media/context identifiers appear only as
-`sha256:<16hex>` digests.
+publication-safe report (CR-BDK-05, CR2-PERS-01): it **excludes** identifiers
+entirely rather than hashing them — `final_media` is omitted and violations
+carry only `index` and `kind` (no `detail`). Media/context identifiers and
+violation details remain in `to_json()` only; truncated identifier hashes are
+deliberately avoided because low-entropy labels are dictionary-reversible.
 
 ## Round 3 (R3-08/R3-09)
 
