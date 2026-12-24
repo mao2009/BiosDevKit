@@ -140,10 +140,11 @@ impl GlyphLayout {
                     .ok_or("offset overflow")?,
             )
             .ok_or_else(|| "offset overflow".to_string())?;
-        if offset > MAX_ROM_BYTES {
-            return Err(format!(
-                "glyph offset {offset} exceeds ROM limit {MAX_ROM_BYTES}"
-            ));
+        let end = offset
+            .checked_add(self.glyph_stride_bytes()?)
+            .ok_or("offset overflow")?;
+        if end > MAX_ROM_BYTES {
+            return Err(format!("glyph end {end} exceeds ROM limit {MAX_ROM_BYTES}"));
         }
         Ok(offset)
     }

@@ -381,9 +381,9 @@ pub fn evaluate_typed(
             (MilestoneStatus::NotReached, pred_not_reached.clone())
         };
         if let Some(w) = witness {
-            if !d.allow_event_reuse {
-                used.insert(w);
-            }
+            // Always record consumption; allow_event_reuse only
+            // relaxes the *search* for this milestone (R2-02).
+            used.insert(w);
         }
         let observed: Vec<String> = preds
             .iter()

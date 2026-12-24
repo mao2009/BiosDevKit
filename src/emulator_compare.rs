@@ -442,6 +442,19 @@ mod tests {
     }
 
     #[test]
+    fn lanes_compared_counts_only_processed_lanes() {
+        // Two lanes; divergence in the first (sorted stream "a")
+        // stops the scan, so only that lane counts as processed (R2-05).
+        let a1 = ev(1, "bios_call", ",\"address\":\"0x10\"");
+        let a2 = String::from("{\"schema_version\":1,\"sequence\":1,\"run_id\":\"r1\",\"stream_id\":\"a\",\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{},\"address\":\"0x20\"}");
+        let a = join(&[a1, a2]);
+        let b = a.replace("0x20", "0x99");
+        let r = compare(&a, &b, &ComparePolicy::default()).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::Diverged);
+        assert_eq!(r.lanes_compared, 1);
+    }
+
+    #[test]
     fn all_events_filtered_is_insufficient_not_identical() {
         let a = join(&[ev(
             1,

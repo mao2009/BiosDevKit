@@ -192,6 +192,9 @@ impl PersistenceReport {
     }
 }
 
+/// Accepts truncated hex digests (>= 8 hex chars) for fixture-scale
+/// evidence; production callers should supply full SHA-256 (64 hex)
+/// for collision resistance (R2-04).
 fn valid_digest(d: &str) -> bool {
     d.len() >= 8 && d.chars().all(|c| c.is_ascii_hexdigit())
 }

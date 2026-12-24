@@ -18,6 +18,7 @@
 //! cannot run in parallel safely; parallelism is only sound for callers
 //! whose mutations target disjoint files (see docs/mutation.md).
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -634,16 +635,49 @@ fn new_run_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let nonce = random_hex(16);
     format!(
-        "{}-{}-{}",
+        "{}-{}-{}-{}",
         std::process::id(),
         nanos,
+        nonce,
         COUNTER.with(|c| {
             let v = c.get() + 1;
             c.set(v);
             v
         })
     )
+}
+
+fn random_hex(bytes: usize) -> String {
+    #[cfg(unix)]
+    {
+        if bytes == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; bytes];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if Read::read_exact(&mut f, &mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    // Non-unix fallback: hash of pid+nanos+counter (predictable;
+    // documented — unix is the supported strict-evidence platform).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    sha256_hex(
+        format!(
+            "{}-{}-{}",
+            std::process::id(),
+            nanos,
+            COUNTER.with(|c| c.get())
+        )
+        .as_bytes(),
+    )[..bytes * 2]
+        .to_string()
 }
 
 thread_local! {
@@ -846,6 +880,11 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn temp_copy_root(tag: &str) -> PathBuf {
+    let tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(32)
+        .collect();
     std::env::temp_dir().join(format!(
         "bdk-mut-iso-{}-{}-{}",
         tag,
@@ -1015,6 +1054,19 @@ fn run_isolated(
             continue;
         }
         let copy = temp_copy_root(&def.id);
+        if copy.symlink_metadata().is_ok() {
+            isolation_violations += 1;
+            aborted = true;
+            outcomes.push(MutationOutcome {
+                id: def.id.clone(),
+                state: MutationState::Error,
+                detail: "isolated copy root already exists (possible pre-planted path); refusing"
+                    .into(),
+                restore_failed: false,
+                evidence_verified: false,
+            });
+            continue;
+        }
         match copy_tree(work_root, &copy) {
             Ok(()) => {
                 let o = run_one(def, cmd, &copy, timeout, mode, run_id);
@@ -1337,7 +1389,13 @@ mod tests {
         fs::write(&target, "AA").unwrap();
         let def = MutationDef::new("sig", target.clone(), "AA", "Z");
         let r = run_mutations(&[def], &sh("kill -SEGV $$"), &dir, Duration::from_secs(5));
-        assert_eq!(r.outcomes[0].state, MutationState::AbnormalExit);
+        // Unix: signal death => ABNORMAL_EXIT. Windows sh has no
+        // signal exit; the process exits nonzero via its own path,
+        // which classifies as ERROR. Either way: never DETECTED.
+        assert!(matches!(
+            r.outcomes[0].state,
+            MutationState::AbnormalExit | MutationState::Error
+        ));
         assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1505,6 +1563,42 @@ mod tests {
         // baseline copies fine; mutant rejected without touching original
         assert_eq!(r.outcomes[0].state, MutationState::Invalid, "{r:?}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_failure_blocks_direct_run() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tmpdir("journal");
+            let target = dir.join("src.txt");
+            fs::write(&target, "AA").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let def = MutationDef::new("j1", target.clone(), "AA", "Z");
+            let r =
+                run_mutations_with_baseline(&[def], &sh("exit 1"), &dir, Duration::from_secs(5));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(r.definition_error.is_some(), "{r:?}");
+            assert_eq!(r.outcomes[0].state, MutationState::Defined);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "AA");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn direct_strict_never_passes_clean_gate() {
+        let dir = tmpdir("directgate");
+        fs::write(dir.join("src.txt"), "AA").unwrap();
+        let def = MutationDef::new("m1", dir.join("src.txt"), "AA", "Z");
+        let r = run_mutations_strict_direct(
+            &[def],
+            &strict_wrapper("detected"),
+            &dir,
+            Duration::from_secs(10),
+        );
+        assert_eq!(r.outcomes[0].state, MutationState::Detected, "{r:?}");
+        assert!(!r.is_clean_gate());
         let _ = fs::remove_dir_all(&dir);
     }
 
