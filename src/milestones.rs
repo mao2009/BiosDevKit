@@ -256,19 +256,22 @@ impl MilestoneReport {
             && self.evidence_sufficient()
             && self.single_session()
     }
-    /// Strict completion requires typed session provenance: one
-    /// non-empty effective `run_id` across the whole report. Empty legacy
-    /// IDs are compatible with any session but cannot satisfy the strict
-    /// session gate on their own.
+    /// Strict completion requires typed session provenance on **every**
+    /// required milestone: each must resolve to a non-empty effective
+    /// `session_run_id`, and all must be identical. Empty legacy IDs are
+    /// compatible with witness assignment, and an `after` successor may
+    /// inherit a predecessor's non-empty run, but an unresolved empty
+    /// provenance cannot satisfy the strict session gate on its own.
     fn single_session(&self) -> bool {
         let mut run: Option<&str> = None;
         for r in &self.results {
-            if let Some(id) = r.session_run_id.as_deref().filter(|s| !s.is_empty()) {
-                if run.is_some_and(|cur| cur != id) {
-                    return false;
-                }
-                run = Some(id);
+            let Some(id) = r.session_run_id.as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if run.is_some_and(|cur| cur != id) {
+                return false;
             }
+            run = Some(id);
         }
         run.is_some()
     }
@@ -853,6 +856,7 @@ mod tests {
         )
         .unwrap();
         assert!(r.overall_complete("c"), "{r:?}");
+        assert_eq!(r.to_json("c")["single_session"], true);
         // All-empty legacy events remain mutually compatible, but lack
         // the typed session provenance required by strict completion.
         let r =
@@ -991,6 +995,43 @@ mod tests {
         let r = evaluate_typed(&defs, &[typed("ea", "s1"), typed("et", "s1")]).unwrap();
         assert!(r.overall_complete("t"), "{r:?}");
         assert_eq!(r.to_json("t")["single_session"], true);
+    }
+
+    #[test]
+    fn r5_partial_provenance_fails_strict_completion() {
+        // Independent milestones must all carry the same non-empty
+        // effective run: a typed predecessor plus an empty legacy
+        // terminal is partial provenance, not one session.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("t").requires(&["et"]),
+        ];
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "")]).unwrap();
+        assert!(r.required_all_reached());
+        assert!(r.terminal_reached("t"));
+        assert!(r.contract_compliant());
+        assert!(r.evidence_sufficient());
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], false);
+        // Same hole from the other direction.
+        let r = evaluate_typed(&defs, &[typed("ea", ""), typed("et", "run-1")]).unwrap();
+        assert!(r.required_all_reached());
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], false);
+        // All-empty and differing non-empty sessions also fail.
+        let r = evaluate_typed(&defs, &[typed("ea", ""), typed("et", "")]).unwrap();
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], false);
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "run-2")]).unwrap();
+        assert!(!r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], false);
+        // Matching non-empty sessions still pass.
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "run-1")]).unwrap();
+        assert!(r.overall_complete("t"), "{r:?}");
+        assert_eq!(r.to_json("t")["single_session"], true);
+        // Legacy evaluate/is_complete behavior is unchanged.
+        let legacy = evaluate(&defs, &["ea".into(), "et".into()]).unwrap();
+        assert!(is_complete(&legacy, "t"));
     }
 
     #[test]
