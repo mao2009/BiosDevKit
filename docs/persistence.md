@@ -14,9 +14,17 @@ contexts cannot be consumed twice or consumed without being set;
   declared.
 - Warm reset: one-shot context (e.g. the 3DO DIPIR warm-resume
   context) survives only if `context_survives_warm_reset`.
-- Media binding: a load from media with no save is a wrong-media
-  violation when saves exist for other media — disc swaps cannot
-  silently inherit another disc's save.
+- Media binding: untyped `Load` is satisfied by any saved media when
+  `save_bound_to_media` is false; when bound, a load with no save on that
+  media is `LOAD_WRONG_MEDIA` if saves exist on other media (disc swaps
+  cannot silently inherit another disc's save). `LoadData` reports
+  `LOAD_WRONG_MEDIA` only when the **same id** was saved on other media
+  (`save_bound_to_media` true); an id absent from all media is
+  `LOAD_WITHOUT_SAVE` when `load_requires_prior_save`, otherwise an allowed
+  observed load that is not `DATA_VERIFIED`. See the R5 policy matrix
+  (`data_load_matching_policy_matrix` in `src/persistence.rs`) for all four
+  `save_bound_to_media` x `load_requires_prior_save` combinations; the
+  Round 4 digest trust boundary is unchanged.
 - An unfinished BIOS feature is reported non-compliant; the contract
   is never relaxed to manufacture a pass. An empty event sequence is
   vacuously compliant but `has_evidence()` is false.
