@@ -202,10 +202,37 @@ fn kill_grouped(pid: u32, child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
+fn parse_proc_stat_pgrp(stat: &str) -> Result<u32, String> {
+    // Format: pid (comm) state ppid pgrp ...; comm may contain spaces
+    // or ')', so the final ')' is the delimiter before numeric fields.
+    let close = stat
+        .rfind(')')
+        .ok_or_else(|| "missing final ')'".to_string())?;
+    if !stat[..close].contains('(') {
+        return Err("missing '(' before final ')'".to_string());
+    }
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+    if fields.len() < 3 {
+        return Err("too few fields after ')'".to_string());
+    }
+    if fields[0].len() != 1
+        || !(fields[0].chars().all(|c| c.is_ascii_alphanumeric()) || fields[0] == "?")
+    {
+        return Err(format!("invalid state '{}'", fields[0]));
+    }
+    fields[1]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid ppid '{}'", fields[1]))?;
+    fields[2]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid pgrp '{}'", fields[2]))
+}
+
+#[cfg(unix)]
 fn group_alive_in_proc(proc_root: &Path, pid: u32) -> Result<bool, String> {
     // /proc scan (Linux): pgrp is field 5 of /proc/<pid>/stat.
     let entries = std::fs::read_dir(proc_root).map_err(|e| format!("proc read_dir failed: {e}"))?;
-    let pgid = pid.to_string();
     for e in entries {
         let e = e.map_err(|e| format!("proc read_dir entry failed: {e}"))?;
         let name = e.file_name();
@@ -220,13 +247,10 @@ fn group_alive_in_proc(proc_root: &Path, pid: u32) -> Result<bool, String> {
             // Any other error means the scan is incomplete: fail closed.
             Err(e) => return Err(format!("stat for pid {name} failed: {e}")),
         };
-        // comm may contain spaces/parens; fields after last ')'
-        if let Some(rest) = stat.rsplit(')').next() {
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
-            if fields.len() > 2 && fields[2] == pgid {
-                return Ok(true);
-            }
+        let pgrp = parse_proc_stat_pgrp(&stat)
+            .map_err(|e| format!("stat for pid {name} malformed: {e}"))?;
+        if pgrp == pid {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1708,6 +1732,60 @@ mod tests {
         fs::write(
             fake_proc.join("4243").join("stat"),
             "4243 (x) S 1 9999 9999 0 -1\n",
+        )
+        .unwrap();
+        assert!(group_alive_in_proc(&fake_proc, 9999).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn malformed_proc_stat_is_fail_closed() {
+        // CR-BDK-R4-03: malformed /proc/<pid>/stat is an inspection
+        // failure, never evidence of "no residual processes".
+        let dir = tmpdir("procmalformed");
+        let fake_proc = dir.join("proc");
+        fs::create_dir_all(fake_proc.join("4244")).unwrap();
+        fs::write(fake_proc.join("4244").join("stat"), "not a valid stat\n").unwrap();
+        let err = group_alive_in_proc(&fake_proc, 9999).unwrap_err();
+        assert!(err.contains("4244"), "{err}");
+        assert!(err.contains("malformed"), "{err}");
+        let def = MutationDef::new("m1", "f", "a", "b");
+        let (state, detail, ev) = classify(
+            &RunOutcome::ResidualInspectionFailed(err),
+            &def,
+            EvidenceMode::StrictEvidence,
+            "run",
+            &[],
+        );
+        assert_eq!(state, MutationState::AbnormalExit);
+        assert!(detail.contains("residual inspection failed"));
+        assert!(!ev);
+        // Other malformed shapes: missing ')', too few fields, bad ppid/pgrp.
+        for bad in [
+            "4244 (x S 1 9999\n",
+            "4244 (x) S 1\n",
+            "4244 (x) S abc 9999\n",
+            "4244 (x) S 1 abc\n",
+            "4244 (x) bogus 1 9999\n",
+        ] {
+            fs::write(fake_proc.join("4244").join("stat"), bad).unwrap();
+            assert!(
+                group_alive_in_proc(&fake_proc, 9999).is_err(),
+                "accepted malformed stat: {bad}"
+            );
+        }
+        // Valid stat with nonmatching pgrp still reports no residual.
+        fs::write(
+            fake_proc.join("4244").join("stat"),
+            "4244 (x) S 1 1234 1234 0 -1\n",
+        )
+        .unwrap();
+        assert!(!group_alive_in_proc(&fake_proc, 9999).unwrap());
+        // Valid stat with matching pgrp still detects residual.
+        fs::write(
+            fake_proc.join("4244").join("stat"),
+            "4244 (x) S 1 9999 9999 0 -1\n",
         )
         .unwrap();
         assert!(group_alive_in_proc(&fake_proc, 9999).unwrap());
