@@ -85,6 +85,9 @@ pub struct MilestoneResult {
     pub missing: Vec<String>,
     pub violated_by: Vec<String>,
     pub order_violations: Vec<String>,
+    /// Single effective session `run_id` propagated through this
+    /// milestone's `after` chain (None when all involved IDs are empty).
+    pub session_run_id: Option<String>,
 }
 
 fn topo_order(defs: &[MilestoneDef]) -> Result<Vec<usize>, String> {
@@ -246,6 +249,22 @@ impl MilestoneReport {
             && self.required_all_reached()
             && self.contract_compliant()
             && self.evidence_sufficient()
+            && self.single_session()
+    }
+    /// Required milestones must all belong to one session: at most one
+    /// non-empty effective `run_id` across the whole report. Empty legacy
+    /// IDs are compatible with any session.
+    fn single_session(&self) -> bool {
+        let mut run: Option<&str> = None;
+        for r in &self.results {
+            if let Some(id) = r.session_run_id.as_deref().filter(|s| !s.is_empty()) {
+                if run.is_some_and(|cur| cur != id) {
+                    return false;
+                }
+                run = Some(id);
+            }
+        }
+        true
     }
     pub fn to_json(&self, terminal_id: &str) -> Value {
         json!({
@@ -299,6 +318,7 @@ pub fn evaluate_typed(
     let order = topo_order(defs)?;
     let mut used: BTreeSet<usize> = BTreeSet::new();
     let mut results_map: BTreeMap<String, MilestoneResult> = BTreeMap::new();
+    let mut sessions: BTreeMap<String, Option<String>> = BTreeMap::new();
     for &i in &order {
         let d = &defs[i];
         let mut preds: Vec<Predicate> = d
@@ -349,51 +369,77 @@ pub fn evaluate_typed(
                 None
             }
         };
-        // R3-10: session integrity along the after-chain. When both
-        // the predecessor witness and a candidate carry a run_id,
-        // they must agree; evidence from different runs is never
-        // implicitly combined into one boot completion. Empty run_id
-        // (legacy kind-only events) imposes no constraint. Sequence
-        // values are never compared across lanes.
-        let pred_run: Option<String> = min_idx.and_then(|m| {
-            let r = &events[m].run_id;
-            if r.is_empty() {
-                None
-            } else {
-                Some(r.clone())
-            }
-        });
-        let witness = events
+        // R3-10 / R4: one effective session constraint is propagated
+        // along the after-chain. All predecessors must agree on at most
+        // one non-empty run_id; an empty legacy witness run_id is
+        // compatible but does not reset the inherited constraint, so a
+        // later run cannot attach to the chain. Sequence values are
+        // never compared across lanes.
+        let pred_runs: BTreeSet<String> = d
+            .after
             .iter()
-            .enumerate()
-            .find(|(idx, ev)| {
-                (min_idx.is_none_or(|m| {
-                    if d.allow_event_reuse {
-                        *idx >= m
-                    } else {
-                        *idx > m
-                    }
-                })) && (d.allow_event_reuse || !used.contains(idx))
-                    && pred_run
-                        .as_ref()
-                        .is_none_or(|r| ev.run_id.is_empty() || &ev.run_id == r)
-                    && preds.iter().all(|p| p.matches(ev))
+            .filter_map(|p| sessions.get(p.as_str()).and_then(|s| s.clone()))
+            .filter(|r| !r.is_empty())
+            .collect();
+        let session_conflict = pred_runs.len() > 1;
+        let effective_run = if session_conflict {
+            None
+        } else {
+            pred_runs.iter().next().cloned()
+        };
+        let witness = if session_conflict {
+            None
+        } else {
+            events
+                .iter()
+                .enumerate()
+                .find(|(idx, ev)| {
+                    (min_idx.is_none_or(|m| {
+                        if d.allow_event_reuse {
+                            *idx >= m
+                        } else {
+                            *idx > m
+                        }
+                    })) && (d.allow_event_reuse || !used.contains(idx))
+                        && effective_run
+                            .as_ref()
+                            .is_none_or(|r| ev.run_id.is_empty() || &ev.run_id == r)
+                        && preds.iter().all(|p| p.matches(ev))
+                })
+                .map(|(idx, _)| idx)
+        };
+        let session_run_id = if session_conflict {
+            None
+        } else if effective_run.is_some() {
+            effective_run.clone()
+        } else {
+            witness.and_then(|w| {
+                let r = &events[w].run_id;
+                if r.is_empty() {
+                    None
+                } else {
+                    Some(r.clone())
+                }
             })
-            .map(|(idx, _)| idx);
+        };
+        sessions.insert(d.id.clone(), session_run_id.clone());
         let (status, order_violations) = if !violated_by.is_empty() {
             (MilestoneStatus::Violated, pred_not_reached.clone())
         } else if witness.is_some() && pred_not_reached.is_empty() {
             (MilestoneStatus::Reached, Vec::new())
-        } else if matches_anywhere && !d.requires.is_empty() {
+        } else if matches_anywhere {
             // Evidence exists but cannot be lawfully assigned
-            // (predecessor missing / out of order / already used).
+            // (predecessor missing / out of order / already used /
+            // conflicting sessions).
             let mut ov = pred_not_reached.clone();
-            if ov.is_empty() && !d.allow_event_reuse {
-                ov.push("<evidence-reuse-or-order>".to_string());
+            if ov.is_empty() {
+                if session_conflict {
+                    ov.push("<session-conflict>".to_string());
+                } else if !d.requires.is_empty() && !d.allow_event_reuse {
+                    ov.push("<evidence-reuse-or-order>".to_string());
+                }
             }
             (MilestoneStatus::Violated, ov)
-        } else if matches_anywhere {
-            (MilestoneStatus::Violated, pred_not_reached.clone())
         } else {
             (MilestoneStatus::NotReached, pred_not_reached.clone())
         };
@@ -422,6 +468,7 @@ pub fn evaluate_typed(
                 violated_by,
                 order_violations,
                 witness,
+                session_run_id,
             },
         );
     }
@@ -515,6 +562,11 @@ mod tests {
 
     fn evts(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+    fn typed(kind: &str, run_id: &str) -> TypedEvent {
+        let mut e = TypedEvent::kind_only(kind);
+        e.run_id = run_id.into();
+        e
     }
     fn chain() -> Vec<MilestoneDef> {
         vec![
@@ -763,5 +815,118 @@ mod tests {
         .unwrap();
         assert!(!r.overall_complete("t"));
         assert!(!r.contract_compliant());
+    }
+
+    #[test]
+    fn r4_empty_legacy_run_id_propagates_session_constraint() {
+        // CR-BDK-R4-01: A(run-1) -> B(empty legacy) -> C(run-2) must
+        // not aggregate two sessions into one completion.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("b").requires(&["eb"]).after(&["a"]),
+            MilestoneDef::new("c").requires(&["ec"]).after(&["b"]),
+        ];
+        let r = evaluate_typed(
+            &defs,
+            &[typed("ea", "run-1"), typed("eb", ""), typed("ec", "run-2")],
+        )
+        .unwrap();
+        assert!(!r.overall_complete("c"), "{r:?}");
+        assert_ne!(r.results[2].status, MilestoneStatus::Reached);
+        // Same effective session propagated through the empty legacy ID.
+        let r = evaluate_typed(
+            &defs,
+            &[typed("ea", "run-1"), typed("eb", ""), typed("ec", "run-1")],
+        )
+        .unwrap();
+        assert!(r.overall_complete("c"), "{r:?}");
+        // All-empty legacy events remain compatible.
+        let r =
+            evaluate_typed(&defs, &[typed("ea", ""), typed("eb", ""), typed("ec", "")]).unwrap();
+        assert!(r.overall_complete("c"), "{r:?}");
+    }
+
+    #[test]
+    fn r4_multiple_predecessors_must_agree_on_one_session() {
+        // CR-BDK-R4-02: checking only the last predecessor's witness
+        // lets mixed run_ids across multiple predecessors combine.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("b").requires(&["eb"]),
+            MilestoneDef::new("c").requires(&["ec"]).after(&["a", "b"]),
+        ];
+        let r = evaluate_typed(
+            &defs,
+            &[
+                typed("ea", "run-1"),
+                typed("eb", "run-2"),
+                typed("ec", "run-2"),
+            ],
+        )
+        .unwrap();
+        assert!(!r.overall_complete("c"), "{r:?}");
+        assert_ne!(r.results[2].status, MilestoneStatus::Reached);
+        // Same run across all predecessors and successor is lawful.
+        let r = evaluate_typed(
+            &defs,
+            &[
+                typed("ea", "run-1"),
+                typed("eb", "run-1"),
+                typed("ec", "run-1"),
+            ],
+        )
+        .unwrap();
+        assert!(r.overall_complete("c"), "{r:?}");
+    }
+
+    #[test]
+    fn r4_predecessor_reuse_does_not_bridge_distinct_runs() {
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("b")
+                .requires(&["eb"])
+                .after(&["a"])
+                .allow_event_reuse(true),
+        ];
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("eb", "run-2")]).unwrap();
+        assert!(!r.overall_complete("b"), "{r:?}");
+        // Reuse still allows sharing the predecessor's witness in one run.
+        let reuse = vec![
+            MilestoneDef::new("a").requires(&["e"]),
+            MilestoneDef::new("b")
+                .requires(&["e"])
+                .after(&["a"])
+                .allow_event_reuse(true),
+        ];
+        let r = evaluate_typed(&reuse, &[typed("e", "run-1")]).unwrap();
+        assert!(r.overall_complete("b"), "{r:?}");
+        // Reuse plus an empty legacy witness must not lose the session
+        // constraint for later milestones.
+        let defs3 = [
+            defs[0].clone(),
+            defs[1].clone(),
+            MilestoneDef::new("c").requires(&["ec"]).after(&["b"]),
+        ];
+        let r = evaluate_typed(
+            &defs3,
+            &[typed("ea", "run-1"), typed("eb", ""), typed("ec", "run-2")],
+        )
+        .unwrap();
+        assert!(!r.overall_complete("c"), "{r:?}");
+    }
+
+    #[test]
+    fn r4_overall_complete_cannot_aggregate_sessions_without_after() {
+        // Independent required milestones still belong to one boot session.
+        let defs = vec![
+            MilestoneDef::new("a").requires(&["ea"]),
+            MilestoneDef::new("t").requires(&["et"]),
+        ];
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "run-2")]).unwrap();
+        assert!(!r.overall_complete("t"), "{r:?}");
+        let r = evaluate_typed(&defs, &[typed("ea", "run-1"), typed("et", "run-1")]).unwrap();
+        assert!(r.overall_complete("t"), "{r:?}");
+        let r = evaluate_typed(&defs, &[typed("ea", ""), typed("et", "")]).unwrap();
+        assert!(r.overall_complete("t"), "{r:?}");
     }
 }

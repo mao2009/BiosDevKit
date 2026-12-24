@@ -202,45 +202,57 @@ fn kill_grouped(pid: u32, child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
-fn group_alive(pid: u32) -> Result<bool, String> {
-    {
-        // /proc scan (Linux): pgrp is field 5 of /proc/<pid>/stat.
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for e in entries.flatten() {
-                let name = e.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !name.chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                if let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) {
-                    // comm may contain spaces/parens; fields after last ')'
-                    if let Some(rest) = stat.rsplit(')').next() {
-                        let fields: Vec<&str> = rest.split_whitespace().collect();
-                        // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
-                        if fields.len() > 2 && fields[2] == pid.to_string() {
-                            return Ok(true);
-                        }
-                    }
-                }
+fn group_alive_in_proc(proc_root: &Path, pid: u32) -> Result<bool, String> {
+    // /proc scan (Linux): pgrp is field 5 of /proc/<pid>/stat.
+    let entries = std::fs::read_dir(proc_root).map_err(|e| format!("proc read_dir failed: {e}"))?;
+    let pgid = pid.to_string();
+    for e in entries {
+        let e = e.map_err(|e| format!("proc read_dir entry failed: {e}"))?;
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(e.path().join("stat")) {
+            Ok(stat) => stat,
+            // Normal race: process exited between read_dir and stat.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Any other error means the scan is incomplete: fail closed.
+            Err(e) => return Err(format!("stat for pid {name} failed: {e}")),
+        };
+        // comm may contain spaces/parens; fields after last ')'
+        if let Some(rest) = stat.rsplit(')').next() {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
+            if fields.len() > 2 && fields[2] == pgid {
+                return Ok(true);
             }
-            return Ok(false);
         }
-        // Fallback (macOS): ps pgid column. Any failure here is an
-        // inspection failure (Err), never a silent "no residual".
-        let out = Command::new("ps")
-            .args(["-eo", "pgid="])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("ps spawn failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("ps exited with {}", out.status));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| l.trim() == pid.to_string()))
     }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn group_alive(pid: u32) -> Result<bool, String> {
+    // /proc scan (Linux), ps fallback (macOS).
+    if Path::new("/proc").is_dir() {
+        return group_alive_in_proc(Path::new("/proc"), pid);
+    }
+    // Fallback (macOS): ps pgid column. Any failure here is an
+    // inspection failure (Err), never a silent "no residual".
+    let out = Command::new("ps")
+        .args(["-eo", "pgid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("ps spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ps exited with {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.trim() == pid.to_string()))
 }
 
 /// Run a command with a hard timeout in its own process group (unix).
@@ -1666,6 +1678,40 @@ mod tests {
         );
         assert_eq!(state, MutationState::AbnormalExit);
         assert!(!ev);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn proc_inspection_failure_is_not_no_residual() {
+        // R4: non-ENOENT stat failure during /proc scan must be an
+        // inspection failure (Err), not an absence of residual processes.
+        let dir = tmpdir("procstat");
+        let fake_proc = dir.join("proc");
+        // EISDIR on stat read: a non-ENOENT per-process inspection failure.
+        fs::create_dir_all(fake_proc.join("4242").join("stat")).unwrap();
+        let err = group_alive_in_proc(&fake_proc, 9999).unwrap_err();
+        let def = MutationDef::new("m1", "f", "a", "b");
+        let (state, _, ev) = classify(
+            &RunOutcome::ResidualInspectionFailed(err),
+            &def,
+            EvidenceMode::StrictEvidence,
+            "run",
+            &[],
+        );
+        assert_eq!(state, MutationState::AbnormalExit);
+        assert!(!ev);
+        // Normal exit race (ENOENT) is tolerated as no residual.
+        fs::remove_dir_all(fake_proc.join("4242")).unwrap();
+        fs::create_dir_all(fake_proc.join("4243")).unwrap();
+        assert!(!group_alive_in_proc(&fake_proc, 9999).unwrap());
+        // A real residual group member is still detected.
+        fs::write(
+            fake_proc.join("4243").join("stat"),
+            "4243 (x) S 1 9999 9999 0 -1\n",
+        )
+        .unwrap();
+        assert!(group_alive_in_proc(&fake_proc, 9999).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
