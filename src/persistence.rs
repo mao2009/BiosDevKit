@@ -141,6 +141,7 @@ pub struct PersistenceReport {
     pub saves_observed: usize,
     pub loads_ok: usize,
     pub loads_data_ok: usize,
+    pub context_ops_observed: usize,
     pub final_media: Option<String>,
 }
 
@@ -151,7 +152,10 @@ impl PersistenceReport {
         self.violations.is_empty()
     }
     pub fn has_evidence(&self) -> bool {
-        self.saves_observed > 0 || self.loads_ok > 0 || self.loads_data_ok > 0
+        self.saves_observed > 0
+            || self.loads_ok > 0
+            || self.loads_data_ok > 0
+            || self.context_ops_observed > 0
     }
     pub fn verdict(&self) -> PersistVerdict {
         if !self.violations.is_empty() {
@@ -166,7 +170,7 @@ impl PersistenceReport {
     }
     /// Publication-safe report (CR-BDK-05): identifiers (media ids,
     /// context ids, file names) and violation details are omitted
-    /// entirely; only structural verdicts and violation kinds remain.
+    /// entirely; only structural verdicts, counts, and violation kinds remain.
     pub fn to_public_json(&self) -> Value {
         json!({
             "schema": "biosdevkit-persistence-public-v1",
@@ -176,6 +180,7 @@ impl PersistenceReport {
             "saves_observed": self.saves_observed,
             "loads_ok": self.loads_ok,
             "loads_data_ok": self.loads_data_ok,
+            "context_ops_observed": self.context_ops_observed,
             // final_media omitted entirely: truncated hashes of
             // low-entropy labels are dictionary-reversible (CR2-PERS-01).
             "violations": self.violations.iter().map(|v| json!({
@@ -192,6 +197,7 @@ impl PersistenceReport {
             "has_evidence": self.has_evidence(),
             "saves_observed": self.saves_observed,
             "loads_ok": self.loads_ok,
+            "context_ops_observed": self.context_ops_observed,
             "final_media": self.final_media,
             "violations": self.violations.iter().map(|v| json!({
                 "index": v.index, "kind": v.kind.as_str(), "detail": v.detail,
@@ -236,6 +242,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
     let mut saves_observed = 0usize;
     let mut loads_ok = 0usize;
     let mut loads_data_ok = 0usize;
+    let mut context_ops_observed = 0usize;
     // (effective_media_key, id) -> (generation, size, digest_lowercase)
     let mut records: BTreeMap<(String, String), (u64, usize, String)> = BTreeMap::new();
     let eff_key = |contract: &PersistContract, media: &Option<String>| -> String {
@@ -416,11 +423,13 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
                 current_media = Some(media.clone());
             }
             PersistEvent::ContextSet { id } => {
+                context_ops_observed += 1;
                 lost.remove(id);
                 consumed_ids.remove(id);
                 contexts.insert(id.clone());
             }
             PersistEvent::ContextConsumed { id } => {
+                context_ops_observed += 1;
                 if contexts.remove(id) {
                     lost.remove(id);
                     consumed_ids.insert(id.clone());
@@ -478,6 +487,7 @@ pub fn evaluate(contract: &PersistContract, events: &[PersistEvent]) -> Persiste
         saves_observed,
         loads_ok,
         loads_data_ok,
+        context_ops_observed,
         final_media: current_media,
     }
 }
@@ -1150,5 +1160,74 @@ mod tests {
         }];
         let r2 = evaluate(&PersistContract::default(), &seq2);
         assert!(r2.to_public_json().get("final_media").is_none());
+    }
+
+    #[test]
+    fn context_only_compliant_sequence_is_evidence_not_data_verified() {
+        // R6-02: context operations are evidence; they must not yield
+        // DATA_VERIFIED and must not remain INSUFFICIENT_EVIDENCE.
+        let r = evaluate(
+            &PersistContract::default(),
+            &[ctx("resume"), PersistEvent::WarmReset, use_ctx("resume")],
+        );
+        assert!(r.is_compliant(), "{r:?}");
+        assert!(r.has_evidence());
+        assert_eq!(r.context_ops_observed, 2);
+        assert_eq!(r.verdict(), PersistVerdict::EventContractCompliant);
+        assert_eq!(r.loads_data_ok, 0);
+    }
+
+    #[test]
+    fn reset_and_disc_swap_only_remain_insufficient_evidence() {
+        for events in [
+            vec![PersistEvent::WarmReset],
+            vec![PersistEvent::PowerCycle],
+            vec![PersistEvent::ColdBoot],
+            vec![PersistEvent::DiscSwap {
+                media: "disc-a".into(),
+            }],
+            vec![
+                PersistEvent::DiscSwap {
+                    media: "disc-a".into(),
+                },
+                PersistEvent::WarmReset,
+            ],
+        ] {
+            let r = evaluate(&PersistContract::default(), &events);
+            assert!(r.is_compliant(), "{r:?}");
+            assert!(!r.has_evidence(), "{r:?}");
+            assert_eq!(r.verdict(), PersistVerdict::InsufficientEvidence, "{r:?}");
+            assert_eq!(r.context_ops_observed, 0);
+        }
+    }
+
+    #[test]
+    fn context_violations_remain_non_compliant() {
+        // R6-02: context evidence must not downgrade violations.
+        let r = evaluate(&PersistContract::default(), &[use_ctx("never")]);
+        assert_eq!(r.verdict(), PersistVerdict::NonCompliant);
+        assert_eq!(r.context_ops_observed, 1);
+        let r = evaluate(
+            &PersistContract::default(),
+            &[ctx("x"), use_ctx("x"), use_ctx("x")],
+        );
+        assert_eq!(r.verdict(), PersistVerdict::NonCompliant);
+        assert_eq!(r.context_ops_observed, 3);
+    }
+
+    #[test]
+    fn public_report_exposes_context_count_without_ids() {
+        let r = evaluate(
+            &PersistContract::default(),
+            &[
+                ctx("secret-ctx"),
+                PersistEvent::WarmReset,
+                use_ctx("secret-ctx"),
+            ],
+        );
+        let pub_j = r.to_public_json();
+        assert_eq!(pub_j["context_ops_observed"], 2);
+        let pub_text = serde_json::to_string(&pub_j).unwrap();
+        assert!(!pub_text.contains("secret-ctx"), "leaked: {pub_text}");
     }
 }

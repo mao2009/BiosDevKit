@@ -86,3 +86,26 @@ source-level breaking change for external crates with exhaustive `match`es, so
 any claim of "no API break" is incorrect; see `README.md` ("Public API
 compatibility") for the required downstream action and the in-repo consumer
 status (no in-repo edits needed).
+
+## Round 6: context-operation evidence (CR-R6-02)
+
+- Context operations (`ContextSet`, `ContextConsumed`) increment
+  `PersistenceReport.context_ops_observed` and count as persistence
+  evidence. A compliant context-only sequence (for example
+  `ContextSet` -> `WarmReset` -> `ContextConsumed` under
+  `context_survives_warm_reset=true`) is `EVENT_CONTRACT_COMPLIANT`,
+  never `DATA_VERIFIED` (data verification still requires matching
+  full 64-hex SHA-256 save/load digests). Empty, reset-only, and
+  disc-swap-only sequences remain `INSUFFICIENT_EVIDENCE`.
+  Violations still take precedence as `NON_COMPLIANT` (including
+  double/unknown consume).
+- `context_ops_observed` is a numeric count only; public JSON may
+  expose it and it carries no identifiers. `to_public_json()`
+  remains anonymized (no media/context IDs, no violation details).
+- **Source-compatibility impact (public struct field):** adding the
+  public `PersistenceReport.context_ops_observed` field is a
+  source-level breaking change for external crates that construct
+  `PersistenceReport` with struct literals or exhaustively
+  destructure it. In-repo consumers construct it only inside
+  `evaluate()` and were updated in the same change; external code
+  must add the new field (or use `..` where applicable).

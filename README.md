@@ -45,6 +45,12 @@ incorrect:
   preserve effective session provenance through legacy empty-run events. This
   breaks external `MilestoneResult` struct literals/destructuring patterns
   that enumerate every field.
+- Round 6 (CR-R6-02) adds the public `PersistenceReport.context_ops_observed`
+  field (numeric context-operation evidence count). This is a source-level
+  breaking change for external crates that construct `PersistenceReport` with
+  struct literals or exhaustively destructure it; add the new field (or use
+  `..` in patterns where applicable). In-repo construction is confined to
+  `evaluate()` and was updated in the same change.
 
 Neither enum is `#[non_exhaustive]`, so downstream `match` expressions that
 enumerate all variants without a wildcard arm fail to compile. Add explicit

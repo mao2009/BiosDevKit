@@ -261,6 +261,10 @@ pub fn compare(
     // divergence on a shared lane is never masked. No lane identifier
     // is echoed.
     let mut one_sided_lane = false;
+    // R6-01: a shared-lane length mismatch is insufficient evidence,
+    // but it must not hide a concrete field/event divergence on a
+    // later shared lane. Record the first mismatch and keep scanning.
+    let mut length_mismatch: Option<FirstDivergence> = None;
     let mut report = EmulatorCompareReport {
         verdict: CompareVerdict::InsufficientEvidence,
         first: None,
@@ -304,24 +308,25 @@ pub fn compare(
                 return Ok(report);
             }
         }
-        if lf.len() != rf.len() {
+        if lf.len() != rf.len() && length_mismatch.is_none() {
             let (ek, ak) = if lf.len() > rf.len() {
                 (public_kind(&lf[n]), None)
             } else {
                 (None, public_kind(&rf[n]))
             };
-            report.first = Some(FirstDivergence {
+            length_mismatch = Some(FirstDivergence {
                 lane_index,
                 event_index: n,
                 differing_fields: vec!["<missing>".to_string()],
                 expected_kind: ek,
                 actual_kind: ak,
             });
-            report.verdict = CompareVerdict::InsufficientEvidence;
-            return Ok(report);
         }
     }
-    report.verdict = if report.compared_events == 0 || one_sided_lane {
+    report.verdict = if report.compared_events == 0 || one_sided_lane || length_mismatch.is_some() {
+        if let Some(m) = length_mismatch {
+            report.first = Some(m);
+        }
         CompareVerdict::InsufficientEvidence
     } else if report.skipped_nondeterministic > 0 || report.skipped_ignored > 0 {
         CompareVerdict::IdenticalUnderPolicy
@@ -655,5 +660,28 @@ mod tests {
             let json = serde_json::to_string(&r.to_json()).unwrap();
             assert!(!json.contains(side_lane), "{json}");
         }
+    }
+
+    #[test]
+    fn length_mismatch_earlier_lane_does_not_hide_later_divergence() {
+        // R6-01: an earlier sorted shared lane with a length mismatch
+        // must not mask a concrete field/event divergence on a later
+        // shared lane. The concrete divergence wins as DIVERGED.
+        let a1 = ev_lane(1, "a-private", "bios_call", "");
+        let a2 = ev_lane(2, "a-private", "interrupt", "");
+        let b_e = ev_lane(1, "b-private", "bios_call", ",\"address\":\"0x10\"");
+        let b_a = ev_lane(1, "b-private", "bios_call", ",\"address\":\"0x20\"");
+        // lane a: expected longer (length mismatch), lane b: field divergence
+        let expected = join(&[a1.clone(), a2, b_e.clone()]);
+        let actual = join(&[a1, b_a]);
+        let r = compare(&expected, &actual, &ComparePolicy::default()).unwrap();
+        assert_eq!(r.verdict, CompareVerdict::Diverged, "{r:?}");
+        let d = r.first.as_ref().expect("divergence");
+        assert_eq!(d.lane_index, 1);
+        assert_eq!(d.event_index, 0);
+        assert_eq!(d.differing_fields, vec!["address".to_string()]);
+        let json = serde_json::to_string(&r.to_json()).unwrap();
+        assert!(!json.contains("a-private"), "{json}");
+        assert!(!json.contains("b-private"), "{json}");
     }
 }
