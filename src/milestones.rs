@@ -180,7 +180,13 @@ impl Predicate {
             Predicate::RegisterPresent(k) => ev.registers.contains_key(k),
             Predicate::DetailPresent(k) => ev.details.contains_key(k),
             Predicate::DetailEqualsJson { key, json } => {
-                ev.details.get(key).map(|v| v.to_string()).as_deref() == Some(json.as_str())
+                let Some(actual) = ev.details.get(key) else {
+                    return false;
+                };
+                match serde_json::from_str::<Value>(json) {
+                    Ok(expected) => actual == &expected,
+                    Err(_) => false,
+                }
             }
             Predicate::RunId(r) => &ev.run_id == r,
             Predicate::StreamId(s) => &ev.stream_id == s,
@@ -1060,5 +1066,41 @@ mod tests {
         assert!(json["results"][0].get("order_violations").is_some());
         let text = json.to_string();
         assert!(!text.contains("run-alpha") && !text.contains("run-beta"));
+    }
+
+    #[test]
+    fn detail_equals_json_uses_structural_equality() {
+        let mut ev = TypedEvent::kind_only("e");
+        ev.details.insert("payload".into(), json!({"b": 1, "a": 2}));
+        // whitespace-insensitive
+        assert!(Predicate::DetailEqualsJson {
+            key: "payload".into(),
+            json: "{ \"a\" : 2 , \"b\" : 1 }".into(),
+        }
+        .matches(&ev));
+        // object key order-insensitive
+        assert!(Predicate::DetailEqualsJson {
+            key: "payload".into(),
+            json: "{\"a\":2,\"b\":1}".into(),
+        }
+        .matches(&ev));
+        // invalid expected JSON never matches/panics
+        assert!(!Predicate::DetailEqualsJson {
+            key: "payload".into(),
+            json: "{not json}".into(),
+        }
+        .matches(&ev));
+        // wrong value still does not match
+        assert!(!Predicate::DetailEqualsJson {
+            key: "payload".into(),
+            json: "{\"a\":2,\"b\":9}".into(),
+        }
+        .matches(&ev));
+        // missing key does not match
+        assert!(!Predicate::DetailEqualsJson {
+            key: "missing".into(),
+            json: "{\"a\":2}".into(),
+        }
+        .matches(&ev));
     }
 }
