@@ -72,3 +72,34 @@ fn boot_chain_from_trace_evidence() {
     let short = milestones::evaluate(&defs, &events[..1]).unwrap();
     assert!(!milestones::is_complete(&short, "handoff"));
 }
+
+#[test]
+fn typed_boot_chain_requires_same_non_empty_run() {
+    let defs = vec![
+        MilestoneDef::new("reset").requires(&["bios_call"]),
+        MilestoneDef::new("handoff")
+            .requires(&["bios_return"])
+            .after(&["reset"]),
+    ];
+    let ok = "{\"schema_version\":1,\"sequence\":1,\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{},\"run_id\":\"r\",\"stream_id\":\"s\"}\n\
+{\"schema_version\":1,\"sequence\":2,\"cpu\":\"arm60\",\"event\":\"bios_return\",\"registers\":{},\"run_id\":\"r\",\"stream_id\":\"s\"}";
+    let report =
+        milestones::evaluate_typed(&defs, &milestones::parse_typed_events(ok).unwrap()).unwrap();
+    assert!(report.overall_complete("handoff"));
+
+    // missing terminal event
+    let missing_terminal = "{\"schema_version\":1,\"sequence\":1,\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{},\"run_id\":\"r\",\"stream_id\":\"s\"}";
+    let report = milestones::evaluate_typed(
+        &defs,
+        &milestones::parse_typed_events(missing_terminal).unwrap(),
+    )
+    .unwrap();
+    assert!(!report.overall_complete("handoff"));
+
+    // mixed-run evidence does not satisfy strict completion
+    let mixed = "{\"schema_version\":1,\"sequence\":1,\"cpu\":\"arm60\",\"event\":\"bios_call\",\"registers\":{},\"run_id\":\"r1\",\"stream_id\":\"s\"}\n\
+{\"schema_version\":1,\"sequence\":2,\"cpu\":\"arm60\",\"event\":\"bios_return\",\"registers\":{},\"run_id\":\"r2\",\"stream_id\":\"s\"}";
+    let report =
+        milestones::evaluate_typed(&defs, &milestones::parse_typed_events(mixed).unwrap()).unwrap();
+    assert!(!report.overall_complete("handoff"));
+}

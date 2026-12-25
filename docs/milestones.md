@@ -56,8 +56,10 @@ and `overall_complete`. Empty contracts are rejected.
 - **Completion scope**: `overall_complete` additionally requires all
   required milestones to belong to that one session, so independent
   milestones cannot aggregate evidence across sessions. All-empty legacy
-  IDs remain mutually compatible; event-order, witness-consumption and
-  reuse rules are unchanged.
+  IDs remain mutually compatible for witness assignment only; this does
+  **not** satisfy Round 5 strict `overall_complete` unless every
+  required milestone has the same non-empty effective `run_id` (see
+  Round 5). Event-order, witness-consumption and reuse rules are unchanged.
 - **API note**: `MilestoneResult::session_run_id` is a new public field; external
   struct literals and exhaustive destructuring patterns must account for it
   (or use `..` in patterns).
